@@ -239,9 +239,8 @@ class ZoneCounter:
         self._explicit_y_ref_near = None if y_ref_near is None else float(y_ref_near)
         self._frame_height = 720.0
         self._refresh_zone_y_bounds()
-        _normalize_directions(self.allowed_directions)
-        for zd in self._zone_allowed_directions:
-            _normalize_directions(zd)
+        self._rebuild_zone_geometry_cache()
+        self._rebuild_direction_cache()
         self.debug = bool(debug)
         self.tracker = CBIoUTracker(**(tracker_config or {
             "lost_track_buffer": 90,
@@ -391,6 +390,77 @@ class ZoneCounter:
         else:
             self._zone_y_mid = None
 
+    @staticmethod
+    def _poly_signature(poly) -> Tuple[int, Tuple[int, ...], bytes]:
+        arr = poly if isinstance(poly, np.ndarray) else np.asarray(poly)
+        return (id(poly), arr.shape, arr.tobytes())
+
+    def _rebuild_zone_geometry_cache(self) -> None:
+        polys = [np.asarray(z.polygon, dtype=np.float64) for z in self.zones]
+        self._cached_polys = polys
+        self._cached_contours = [p.reshape(-1, 1, 2).astype(np.int32) for p in polys]
+        self._cached_poly_sigs = [self._poly_signature(z.polygon) for z in self.zones]
+
+    def _ensure_zone_geometry_cache(self) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        sigs = self._cached_poly_sigs
+        if len(self.zones) != len(sigs):
+            self._refresh_zone_y_bounds()
+            self._rebuild_zone_geometry_cache()
+            self._rebuild_direction_cache()
+            return self._cached_polys, self._cached_contours
+        for z, sig in zip(self.zones, sigs):
+            if self._poly_signature(z.polygon) != sig:
+                self._refresh_zone_y_bounds()
+                self._rebuild_zone_geometry_cache()
+                break
+        return self._cached_polys, self._cached_contours
+
+    def _raw_zone_direction_spec(self, zone_idx: int) -> Tuple[object, float]:
+        zone = self.zones[zone_idx] if 0 <= zone_idx < len(self.zones) else None
+        raw_dirs = getattr(zone, "allowed_directions", None) if zone is not None else None
+        if raw_dirs is None and 0 <= zone_idx < len(self._zone_allowed_directions):
+            raw_dirs = self._zone_allowed_directions[zone_idx]
+        if raw_dirs is None:
+            raw_dirs = self.allowed_directions
+        angle = getattr(zone, "flow_max_angle_deg", None) if zone is not None else None
+        if angle is None and 0 <= zone_idx < len(self._zone_flow_max_angle_deg):
+            angle = self._zone_flow_max_angle_deg[zone_idx]
+        if angle is None:
+            angle = self.flow_max_angle_deg
+        return raw_dirs, float(angle)
+
+    def _rebuild_direction_cache(self) -> None:
+        default_dirs = _normalize_directions(self.allowed_directions)
+        default_angle = float(self.flow_max_angle_deg)
+        self._cached_default_dirs = default_dirs
+        self._cached_default_cos_thr = math.cos(math.radians(default_angle))
+        self._cached_default_dir_key = (self.allowed_directions, default_angle)
+        for zd in self._zone_allowed_directions:
+            if zd is not None:
+                _normalize_directions(zd)
+        zone_dirs: List[List[Tuple[float, float]]] = []
+        zone_cos: List[float] = []
+        zone_keys: List[Tuple[object, float]] = []
+        for zi in range(len(self.zones)):
+            raw_dirs, angle = self._raw_zone_direction_spec(zi)
+            target_dirs = (
+                default_dirs if raw_dirs is self.allowed_directions
+                else _normalize_directions(raw_dirs)
+            )
+            zone_dirs.append(target_dirs)
+            zone_cos.append(math.cos(math.radians(angle)))
+            zone_keys.append((raw_dirs, angle))
+        self._cached_zone_dirs = zone_dirs
+        self._cached_zone_cos_thr = zone_cos
+        self._cached_zone_dir_keys = zone_keys
+
+    def invalidate_zone_cache(self) -> None:
+        """Rebuild cached zone geometry, perspective Y bounds, and flow vectors."""
+        with self._zone_lock:
+            self._refresh_zone_y_bounds()
+            self._rebuild_zone_geometry_cache()
+            self._rebuild_direction_cache()
+
     def _perspective_scale(self, y2: float) -> float:
         return perspective_scale_for_y(
             y2, self._zone_y_far, self._zone_y_mid, self._zone_y_near,
@@ -421,33 +491,37 @@ class ZoneCounter:
         min_track_frames: Optional[int] = None,
     ) -> None:
         """Apply hot-reloaded YAML thresholds in place without dropping latches."""
-        if min_displacement_px is not None:
-            self.min_disp2 = float(min_displacement_px) ** 2
         if allowed_directions is not ...:
             _normalize_directions(allowed_directions)
-            self.allowed_directions = allowed_directions
-        if flow_max_angle_deg is not None:
-            self.flow_max_angle_deg = float(flow_max_angle_deg)
-        if ghost_ttl_frames is not None:
-            self.ghost_ttl_frames = int(ghost_ttl_frames)
-            self.max_stale_frames = max(self.max_stale_frames, self.ghost_ttl_frames + 1)
-        if ghost_radius_px is not None:
-            self.ghost_radius_px = float(ghost_radius_px)
-            self.ghost_r2 = self.ghost_radius_px ** 2
-        if truck_min_area is not None:
-            self.truck_min_area = float(truck_min_area)
-            if not self._explicit_truck_promote_area:
-                self.truck_promote_area = self.truck_min_area * 1.25
-        if truck_confirm_frames is not None:
-            self.truck_confirm_frames = max(1, int(truck_confirm_frames))
-        if truck_min_height_ratio is not None:
-            self.truck_min_height_ratio = max(0.0, float(truck_min_height_ratio))
-        if scale_far is not None:
-            self.scale_far = float(scale_far)
-        if scale_near is not None:
-            self.scale_near = float(scale_near)
-        if min_track_frames is not None:
-            self.min_track_frames = max(1, int(min_track_frames))
+        with self._zone_lock:
+            if min_displacement_px is not None:
+                self.min_disp2 = float(min_displacement_px) ** 2
+            if allowed_directions is not ...:
+                self.allowed_directions = allowed_directions
+            if flow_max_angle_deg is not None:
+                self.flow_max_angle_deg = float(flow_max_angle_deg)
+            if ghost_ttl_frames is not None:
+                self.ghost_ttl_frames = int(ghost_ttl_frames)
+                self.max_stale_frames = max(self.max_stale_frames, self.ghost_ttl_frames + 1)
+            if ghost_radius_px is not None:
+                self.ghost_radius_px = float(ghost_radius_px)
+                self.ghost_r2 = self.ghost_radius_px ** 2
+            if truck_min_area is not None:
+                self.truck_min_area = float(truck_min_area)
+                if not self._explicit_truck_promote_area:
+                    self.truck_promote_area = self.truck_min_area * 1.25
+            if truck_confirm_frames is not None:
+                self.truck_confirm_frames = max(1, int(truck_confirm_frames))
+            if truck_min_height_ratio is not None:
+                self.truck_min_height_ratio = max(0.0, float(truck_min_height_ratio))
+            if scale_far is not None:
+                self.scale_far = float(scale_far)
+            if scale_near is not None:
+                self.scale_near = float(scale_near)
+            if min_track_frames is not None:
+                self.min_track_frames = max(1, int(min_track_frames))
+            if allowed_directions is not ... or flow_max_angle_deg is not None:
+                self._rebuild_direction_cache()
 
     def _motor_locked(self, tid: int) -> bool:
         """Read-only mirror of the motor-inertia branch in `_resolved_class`."""
@@ -496,25 +570,36 @@ class ZoneCounter:
 
     def _is_direction_allowed(self, dx: float, dy: float, zone_idx: int = 0) -> bool:
         """True if movement (dx, dy) aligns within flow_max_angle_deg of allowed flows."""
-        zone = self.zones[zone_idx] if 0 <= zone_idx < len(self.zones) else None
-        raw_dirs = getattr(zone, "allowed_directions", None) if zone is not None else None
-        if raw_dirs is None and 0 <= zone_idx < len(self._zone_allowed_directions):
-            raw_dirs = self._zone_allowed_directions[zone_idx]
-        if raw_dirs is None:
-            raw_dirs = self.allowed_directions
-        target_dirs = _normalize_directions(raw_dirs)
+        if 0 <= zone_idx < len(self._cached_zone_dirs):
+            raw_dirs, angle = self._raw_zone_direction_spec(zone_idx)
+            cached_raw, cached_angle = self._cached_zone_dir_keys[zone_idx]
+            if raw_dirs is cached_raw and angle == cached_angle:
+                target_dirs = self._cached_zone_dirs[zone_idx]
+                cos_thr = self._cached_zone_cos_thr[zone_idx]
+            else:
+                target_dirs = _normalize_directions(raw_dirs)
+                cos_thr = math.cos(math.radians(angle))
+                self._cached_zone_dirs[zone_idx] = target_dirs
+                self._cached_zone_cos_thr[zone_idx] = cos_thr
+                self._cached_zone_dir_keys[zone_idx] = (raw_dirs, angle)
+        else:
+            angle = float(self.flow_max_angle_deg)
+            cached_raw, cached_angle = self._cached_default_dir_key
+            if self.allowed_directions is cached_raw and angle == cached_angle:
+                target_dirs = self._cached_default_dirs
+                cos_thr = self._cached_default_cos_thr
+            else:
+                target_dirs = _normalize_directions(self.allowed_directions)
+                cos_thr = math.cos(math.radians(angle))
+                self._cached_default_dirs = target_dirs
+                self._cached_default_cos_thr = cos_thr
+                self._cached_default_dir_key = (self.allowed_directions, angle)
         if not target_dirs:
             return True
         norm = math.hypot(dx, dy)
         if norm <= 1e-9:
             return False
-        angle = getattr(zone, "flow_max_angle_deg", None) if zone is not None else None
-        if angle is None and 0 <= zone_idx < len(self._zone_flow_max_angle_deg):
-            angle = self._zone_flow_max_angle_deg[zone_idx]
-        if angle is None:
-            angle = self.flow_max_angle_deg
         ux, uy = dx / norm, dy / norm
-        cos_thr = math.cos(math.radians(float(angle)))
         return max(ux * vx + uy * vy for vx, vy in target_dirs) >= cos_thr
 
     def _reattribute(self, zi: int, tid: int, vote: int, conf: float,
@@ -806,9 +891,7 @@ class ZoneCounter:
         cents = centroids(dets.xyxy)
         tids = dets.tracker_id.astype(int)
         live = set(int(t) for t in tids)
-        # contours rebuilt per frame: ZoneEditor drags polygon points live
-        polys = [np.asarray(z.polygon, dtype=np.float64) for z in self.zones]
-        contours = [p.reshape(-1, 1, 2).astype(np.int32) for p in polys]
+        polys, contours = self._ensure_zone_geometry_cache()
         # truck/bus boxes this frame, for cabin suppression (raw class: a truck
         # flickering to car for one frame is rare and cheap to miss)
         truck_boxes = ([dets.xyxy[j] for j in range(len(dets))
@@ -1127,6 +1210,8 @@ class ZoneCounter:
             if 0 <= idx < len(self._zone_flow_max_angle_deg):
                 self._zone_flow_max_angle_deg[idx] = ang
             self._refresh_zone_y_bounds()
+            self._rebuild_zone_geometry_cache()
+            self._rebuild_direction_cache()
             self._counted = [set() for _ in self.zones]
             self.counted_id_class = [dict() for _ in self.zones]
             self._recent = [deque() for _ in self.zones]
@@ -1170,6 +1255,8 @@ class ZoneCounter:
             self._zone_allowed_directions = new_ads
             self._zone_flow_max_angle_deg = new_angs
             self._refresh_zone_y_bounds()
+            self._rebuild_zone_geometry_cache()
+            self._rebuild_direction_cache()
             self._counted = [set() for _ in self.zones]
             self.counted_id_class = [dict() for _ in self.zones]
             self._recent = [deque() for _ in self.zones]

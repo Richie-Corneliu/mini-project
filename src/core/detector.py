@@ -1,11 +1,14 @@
 """RT-DETR inference + cross-class NMS. No tracking, no counting here."""
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple, Union
+import logging
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import supervision as sv
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 # COCO ids: 2 car, 3 motorcycle, 5 bus, 7 truck. mobil/bus/truk > motor.
 CLASS_PRIORITY = {2: 2, 5: 2, 7: 2, 3: 1}
@@ -248,6 +251,7 @@ class Detector:
         self.y_ref_mid = None if y_ref_mid is None else float(y_ref_mid)
         self.scale_far = float(scale_far)
         self.scale_near = float(scale_near)
+        self._batch_supported: bool = True
         if polygons is not None:
             self.configure_perspective_from_polygons(
                 polygons,
@@ -388,40 +392,102 @@ class Detector:
                 out.data["perspective_truck"] = np.isin(out.class_id, TRUCK_CLS)
         return out
 
-    def detect(self, frame: np.ndarray,
-               truck_min_area: Optional[float] = None,
-               car_min_area: Optional[float] = None,
-               polygons: Optional[Sequence] = None,
-               perspective_scaling: Optional[bool] = None,
-               y_ref_far: Optional[float] = None,
-               y_ref_mid: Optional[float] = None,
-               y_ref_near: Optional[float] = None,
-               scale_far: Optional[float] = None,
-               scale_near: Optional[float] = None,
-               truck_min_height_ratio: Optional[float] = None) -> sv.Detections:
-        r = self.model.predict(
-            frame, conf=self.conf, imgsz=self.imgsz,
-            device=self.device, classes=self.classes,
-            verbose=False,
-        )[0]
+    def _result_to_raw_detections(self, r) -> sv.Detections:
         b = r.boxes
         if b is None or len(b) == 0:
             return sv.Detections.empty()
         confs = b.conf.cpu().numpy()
         cls_ids = b.cls.int().cpu().numpy()
+        xyxy = b.xyxy.cpu().numpy()
         mask = confs >= self.conf
         if self.min_area > 0:
-            areas = (b.xyxy[:, 2] - b.xyxy[:, 0]) * (b.xyxy[:, 3] - b.xyxy[:, 1])
-            mask &= areas.cpu().numpy() >= self.min_area
+            areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
+            mask &= areas >= self.min_area
         if not mask.any():
             return sv.Detections.empty()
-        dets = sv.Detections(
-            xyxy=b.xyxy.cpu().numpy()[mask],
+        return sv.Detections(
+            xyxy=xyxy[mask],
             confidence=confs[mask],
             class_id=cls_ids[mask],
         )
-        dets = cross_class_nms(dets, self.duplicate_iou)
-        fh = int(frame.shape[0]) if hasattr(frame, "shape") and len(frame.shape) >= 2 else None
+
+    @staticmethod
+    def _is_batch_shape_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        if "out of memory" in msg:
+            return False
+        return any(
+            tok in msg
+            for tok in (
+                "max model size",
+                "not equal to",
+                "batch",
+                "shape",
+                "size",
+                "dimension",
+                "profile",
+                "binding",
+                "dynamic",
+                "mismatch",
+            )
+        )
+
+    def predict_raw(self, frame: np.ndarray) -> sv.Detections:
+        """Run model inference and filter by confidence and minimum box area."""
+        r = self.model.predict(
+            frame, conf=self.conf, imgsz=self.imgsz,
+            device=self.device, classes=self.classes,
+            verbose=False,
+        )[0]
+        return self._result_to_raw_detections(r)
+
+    def predict_raw_batch(self, frames: Sequence[np.ndarray]) -> List[sv.Detections]:
+        """Run batched model inference, falling back per-frame if the engine rejects batch > 1."""
+        frame_list = list(frames)
+        if not frame_list:
+            return []
+        if len(frame_list) == 1:
+            return [self.predict_raw(frame_list[0])]
+        if not getattr(self, "_batch_supported", True):
+            return [self.predict_raw(f) for f in frame_list]
+        try:
+            results = self.model.predict(
+                frame_list, conf=self.conf, imgsz=self.imgsz,
+                device=self.device, classes=self.classes,
+                verbose=False,
+            )
+            if len(results) != len(frame_list):
+                raise ValueError(
+                    f"batch predict returned {len(results)} results for {len(frame_list)} frames"
+                )
+            return [self._result_to_raw_detections(r) for r in results]
+        except (AssertionError, RuntimeError, ValueError) as exc:
+            if self._is_batch_shape_error(exc):
+                self._batch_supported = False
+                log.warning(
+                    "Batched inference rejected by engine (%s); falling back to per-frame predict_raw",
+                    exc,
+                )
+                return [self.predict_raw(f) for f in frame_list]
+            raise
+
+    def postprocess(self, dets: sv.Detections,
+                    frame_height: Optional[int] = None,
+                    truck_min_area: Optional[float] = None,
+                    car_min_area: Optional[float] = None,
+                    polygons: Optional[Sequence] = None,
+                    perspective_scaling: Optional[bool] = None,
+                    y_ref_far: Optional[float] = None,
+                    y_ref_mid: Optional[float] = None,
+                    y_ref_near: Optional[float] = None,
+                    scale_far: Optional[float] = None,
+                    scale_near: Optional[float] = None,
+                    truck_min_height_ratio: Optional[float] = None) -> sv.Detections:
+        """Run CPU cross-class NMS and perspective/size heuristics on raw detections."""
+        if dets is None or len(dets) == 0:
+            return sv.Detections.empty() if dets is None else dets
+        if dets.class_id is not None:
+            dets = cross_class_nms(dets, self.duplicate_iou)
         return self._apply_size_heuristics(
             dets,
             truck_min_area=truck_min_area,
@@ -434,5 +500,32 @@ class Detector:
             scale_far=scale_far,
             scale_near=scale_near,
             truck_min_height_ratio=truck_min_height_ratio,
+            frame_height=frame_height,
+        )
+
+    def detect(self, frame: np.ndarray,
+               truck_min_area: Optional[float] = None,
+               car_min_area: Optional[float] = None,
+               polygons: Optional[Sequence] = None,
+               perspective_scaling: Optional[bool] = None,
+               y_ref_far: Optional[float] = None,
+               y_ref_mid: Optional[float] = None,
+               y_ref_near: Optional[float] = None,
+               scale_far: Optional[float] = None,
+               scale_near: Optional[float] = None,
+               truck_min_height_ratio: Optional[float] = None) -> sv.Detections:
+        fh = int(frame.shape[0]) if hasattr(frame, "shape") and len(frame.shape) >= 2 else None
+        return self.postprocess(
+            self.predict_raw(frame),
             frame_height=fh,
+            truck_min_area=truck_min_area,
+            car_min_area=car_min_area,
+            polygons=polygons,
+            perspective_scaling=perspective_scaling,
+            y_ref_far=y_ref_far,
+            y_ref_mid=y_ref_mid,
+            y_ref_near=y_ref_near,
+            scale_far=scale_far,
+            scale_near=scale_near,
+            truck_min_height_ratio=truck_min_height_ratio,
         )

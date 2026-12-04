@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -579,11 +581,121 @@ class StageProfiler:
             log.info("%s", line)
 
 
+class BatchInferenceCoordinator:
+    """Micro-batch raw GPU inference across multiple _ai_worker threads."""
+
+    def __init__(self, det, gpu_lock: threading.Lock, max_batch: int,
+                 batch_window_ms: float = 10.0,
+                 stop_event: threading.Event | None = None):
+        self.det = det
+        self.gpu_lock = gpu_lock
+        self.max_batch = max(1, int(max_batch))
+        self.batch_window_sec = max(0.0, float(batch_window_ms)) / 1000.0
+        self._stop_event = stop_event
+        self._cond = threading.Condition()
+        self._pending: list = []
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+
+    def _is_stopping(self) -> bool:
+        return self._stopped or (
+            self._stop_event is not None and self._stop_event.is_set()
+        )
+
+    def start(self) -> BatchInferenceCoordinator:
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            self._stopped = False
+            self._thread = threading.Thread(
+                target=self._run, daemon=True, name="batch-infer"
+            )
+            self._thread.start()
+        return self
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+            th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=timeout)
+
+    def submit(self, frame: np.ndarray, timeout: float | None = None) -> sv.Detections:
+        done = threading.Event()
+        result_slot: list = [None, None]
+        with self._cond:
+            if self._is_stopping():
+                raise RuntimeError("BatchInferenceCoordinator is stopped")
+            self._pending.append((frame, done, result_slot))
+            self._cond.notify()
+        if timeout is not None:
+            if not done.wait(timeout=timeout):
+                raise TimeoutError("BatchInferenceCoordinator submit timed out")
+        else:
+            while not done.wait(timeout=0.2):
+                if self._is_stopping():
+                    break
+            if not done.is_set():
+                raise RuntimeError("BatchInferenceCoordinator stopped")
+        if result_slot[1] is not None:
+            raise result_slot[1]
+        return result_slot[0]
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._cond:
+                    while not self._pending and not self._is_stopping():
+                        self._cond.wait(timeout=0.1)
+                    if not self._pending:
+                        break
+                    if self.max_batch > 1 and self.batch_window_sec > 0.0:
+                        deadline = time.monotonic() + self.batch_window_sec
+                        while (len(self._pending) < self.max_batch
+                               and not self._is_stopping()):
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0.0:
+                                break
+                            self._cond.wait(timeout=remaining)
+                    batch = self._pending[:self.max_batch]
+                    del self._pending[:self.max_batch]
+                frames = [item[0] for item in batch]
+                try:
+                    with self.gpu_lock:
+                        if hasattr(self.det, "predict_raw_batch"):
+                            outputs = self.det.predict_raw_batch(frames)
+                        elif hasattr(self.det, "predict_raw"):
+                            outputs = [self.det.predict_raw(f) for f in frames]
+                        else:
+                            outputs = [self.det.detect(f) for f in frames]
+                    if len(outputs) != len(batch):
+                        raise ValueError(
+                            f"batch inference returned {len(outputs)} outputs "
+                            f"for {len(batch)} frames"
+                        )
+                except Exception as exc:
+                    for _, done, slot in batch:
+                        slot[1] = exc
+                        done.set()
+                else:
+                    for (_, done, slot), dets in zip(batch, outputs):
+                        slot[0] = dets
+                        done.set()
+        finally:
+            with self._cond:
+                leftover = self._pending[:]
+                self._pending.clear()
+            for _, done, slot in leftover:
+                slot[1] = RuntimeError("BatchInferenceCoordinator stopped")
+                done.set()
+
+
 def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                stop_event, prof, reset_flag, t_start, audit=None, debug=False,
                publish_api=False, force_focus=False, record_dir=None,
                record_desired=False, det_overrides=None, stats=None,
-               hot_reloader=None):
+               hot_reloader=None, batch_coordinator=None):
     """Inference loop: consumes every raw frame the display thread delivers
     (acquire rate, no idle throttling — ByteTrack needs temporal density for
     accurate background counting), runs the model, and stores the overlay.
@@ -613,7 +725,8 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             node_id, counter, hourly_counts,
             slot_counts=slot_counts, session_starts=session_starts,
         )
-    writer = None          # per-node cv2.VideoWriter, open while recording
+    writer = None          # per-node video writer, open while recording
+    overlay_active = False
     record_desired = bool(record_desired)
     if record_desired:
         log.info("Node %s starts recording (--record)", node_id)
@@ -664,7 +777,6 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             continue
         frame, arrival, wall = raw
         set_node_frame_size(node_id, frame.shape[1], frame.shape[0])
-        focused = force_focus or get_active_focus() == node_id
 
         command = pop_command(node_id)
         # update_zone arrives as {"action": "update_zone", "points": [[0-1], ...]}.
@@ -732,12 +844,25 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
 
         try:
             # ---- [RT-DETR + ByteTrack INFERENCE] ----
-            # detect() runs on the shared engine; gpu_lock serializes calls so
-            # one TensorRT context serves all nodes. t_infer includes the wait
-            # for that lock, which is the GPU-contention signal.
+            # Only GPU model forward runs under gpu_lock so CPU NMS / size
+            # heuristics never stall other nodes waiting on TensorRT.
             t = time.perf_counter()
-            with gpu_lock:
-                raw_dets = det.detect(frame, **(det_overrides or {}))
+            if batch_coordinator is not None and hasattr(det, "postprocess"):
+                pred_dets = batch_coordinator.submit(frame)
+                overrides = det_overrides.copy() if det_overrides else {}
+                fh = (int(frame.shape[0])
+                      if hasattr(frame, "shape") and len(frame.shape) >= 2 else None)
+                raw_dets = det.postprocess(pred_dets, frame_height=fh, **overrides)
+            elif hasattr(det, "predict_raw") and hasattr(det, "postprocess"):
+                with gpu_lock:
+                    pred_dets = det.predict_raw(frame)
+                    overrides = dict(det_overrides) if det_overrides else {}
+                fh = (int(frame.shape[0])
+                      if hasattr(frame, "shape") and len(frame.shape) >= 2 else None)
+                raw_dets = det.postprocess(pred_dets, frame_height=fh, **overrides)
+            else:
+                with gpu_lock:
+                    raw_dets = det.detect(frame, **(det_overrides or {}))
             t_infer = time.perf_counter() - t
             t = time.perf_counter()
             dets = counter.track(raw_dets, frame)
@@ -745,6 +870,8 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             events = counter.update(dets, now=arrival,
                                     freeze=streamer.is_frozen())
         except Exception as e:
+            if stop_event.is_set():
+                break
             log.warning("node %s detector: %s", node_id, e)
             continue
 
@@ -775,26 +902,32 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                              ev["class_name"], ev["track_id"], ev["confidence"],
                              ev["zone"], counter.total)
 
-        snap = None
-        if len(dets) and dets.tracker_id is not None:
-            snap = (dets.xyxy, dets.tracker_id, dets.class_id,
-                    centroids(dets.xyxy).astype(int), dets.confidence)
-        # Copy the live containers so the display thread reads a stable view.
-        bus.set_overlay({
-            "snap": snap,
-            "counts": dict(counter.total_by_class),
-            "trails": {k: list(v) for k, v in counter.trails.items()},
-        })
+        focused = force_focus or get_active_focus() == node_id
+        if focused or writer is not None:
+            snap = None
+            if len(dets) and dets.tracker_id is not None:
+                snap = (dets.xyxy, dets.tracker_id, dets.class_id,
+                        centroids(dets.xyxy).astype(int), dets.confidence)
+            counts_copy = dict(counter.total_by_class)
+            trails_copy = {k: list(v) for k, v in counter.trails.items()}
+            # Copy the live containers so the display thread reads a stable view.
+            bus.set_overlay({
+                "snap": snap,
+                "counts": counts_copy,
+                "trails": trails_copy,
+            })
+            overlay_active = True
 
-        # Recording: annotate on a copy and write, subscriber or not. The AI
-        # loop runs at acquire rate, so the file paces to the source fps.
-        if writer is not None:
-            out = frame.copy()
-            if renderer is not None:
-                renderer.draw(out, snap, dict(counter.total_by_class),
-                              trails={k: list(v)
-                                      for k, v in counter.trails.items()})
-            writer.write(np.ascontiguousarray(out))
+            # Recording: annotate on a copy and write, subscriber or not. The AI
+            # loop runs at acquire rate, so the file paces to the source fps.
+            if writer is not None:
+                out = frame.copy()
+                if renderer is not None:
+                    renderer.draw(out, snap, counts_copy, trails=trails_copy)
+                writer.write(np.ascontiguousarray(out))
+        elif overlay_active:
+            bus.set_overlay(None)
+            overlay_active = False
 
         if publish_api:
             totals = counter.total_by_class
@@ -819,18 +952,160 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
         log.info("Node %s recording saved on shutdown", node_id)
 
 
+def _subprocess_creationflags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _has_h264_nvenc(ffmpeg_bin: str) -> bool:
+    """Return True if ffmpeg lists h264_nvenc and a 1-frame hardware encode succeeds."""
+    kwargs = {"capture_output": True, "timeout": 5, "check": False}
+    cflags = _subprocess_creationflags()
+    if cflags:
+        kwargs["creationflags"] = cflags
+    try:
+        res = subprocess.run([ffmpeg_bin, "-hide_banner", "-encoders"],
+                             text=True, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0 or "h264_nvenc" not in (res.stdout or ""):
+        return False
+    probe_cmd = [
+        ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", "256x256", "-r", "25", "-i", "-",
+        "-frames:v", "1", "-c:v", "h264_nvenc", "-preset", "p4",
+        "-pix_fmt", "yuv420p", "-f", "null", "-",
+    ]
+    try:
+        probe = subprocess.run(probe_cmd, input=bytes(256 * 256 * 3), **kwargs)
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class _FFmpegVideoWriter:
+    """Pipe raw BGR24 frames into an ffmpeg h264_nvenc subprocess."""
+
+    def __init__(self, path, width: int, height: int, fps: int, ffmpeg_bin: str):
+        self.path = Path(path)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = max(1, int(fps))
+        self._closed = False
+        self._proc = None
+        cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{self.width}x{self.height}", "-r", str(self.fps), "-i", "-",
+            "-an", "-c:v", "h264_nvenc", "-preset", "p4", "-pix_fmt", "yuv420p",
+            str(self.path),
+        ]
+        popen_kwargs = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        cflags = _subprocess_creationflags()
+        if cflags:
+            popen_kwargs["creationflags"] = cflags
+        try:
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
+        except (OSError, subprocess.SubprocessError):
+            self._proc = None
+            self._closed = True
+            return
+        if self._proc.poll() is not None:
+            self.release()
+
+    def isOpened(self) -> bool:
+        return (
+            not self._closed
+            and self._proc is not None
+            and self._proc.poll() is None
+            and self._proc.stdin is not None
+            and not self._proc.stdin.closed
+        )
+
+    def write(self, frame: np.ndarray) -> bool:
+        if not self.isOpened():
+            return False
+        if (frame is None or not hasattr(frame, "shape")
+                or len(frame.shape) < 2
+                or frame.shape[0] != self.height
+                or frame.shape[1] != self.width):
+            return False
+        buf = np.ascontiguousarray(frame)
+        try:
+            self._proc.stdin.write(memoryview(buf).cast("B"))
+            return True
+        except (BrokenPipeError, OSError, ValueError) as e:
+            log.warning("ffmpeg h264_nvenc write failed for %s (%s)", self.path, e)
+            self.release()
+            return False
+
+    def release(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.SubprocessError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+
 def _open_writer(frame, node_id, record_dir, fps):
     """Per-node annotated-video sink: logs/output_{node_id}_{ts}.mp4.
-    mp4v first, AVI/XVID fallback for Windows builds without an MP4 backend.
-    fps follows the AI loop = the acquire rate, so playback is real-time."""
+    Prefers ffmpeg h264_nvenc when available, with fallback to OpenCV
+    mp4v / AVI XVID. fps follows the AI loop = the acquire rate, so
+    playback is real-time."""
     h, w = frame.shape[:2]
+    fps_int = round(fps) or 25
     ts = time.strftime("%Y%m%d_%H%M%S")
     out_dir = Path(record_dir) if record_dir else Path("logs")
     out_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin and w % 2 == 0 and h % 2 == 0 and _has_h264_nvenc(ffmpeg_bin):
+        path = out_dir / f"output_{node_id}_{ts}.mp4"
+        fw = _FFmpegVideoWriter(path, w, h, fps_int, ffmpeg_bin)
+        if fw.isOpened():
+            log.info("Node %s audit video (h264_nvenc): %s", node_id, path)
+            return fw
+        fw.release()
+        Path(path).unlink(missing_ok=True)
     for fourcc, ext in (("mp4v", "mp4"), ("XVID", "avi")):
         path = out_dir / f"output_{node_id}_{ts}.{ext}"
         vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*fourcc),
-                             round(fps) or 25, (w, h))
+                             fps_int, (w, h))
         if vw.isOpened():
             log.info("Node %s audit video: %s", node_id, path)
             return vw
@@ -1056,6 +1331,14 @@ def run_multi(cfg, nodes, duration=None, debug=False,
     ).start()
     log.info("API server on http://localhost:8000 (%d nodes)", len(nodes))
 
+    batch_coordinator = BatchInferenceCoordinator(
+        det=det,
+        gpu_lock=gpu_lock,
+        max_batch=max(1, len(nodes)),
+        batch_window_ms=10.0,
+        stop_event=stop,
+    ).start()
+
     workers = []
     for n in nodes:
         node_id = n["id"]
@@ -1097,7 +1380,11 @@ def run_multi(cfg, nodes, duration=None, debug=False,
             args=(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                   stop, prof, reset_flag, t0, None, debug, True, False,
                   "logs", False, det_over),
-            kwargs={"stats": stats, "hot_reloader": reloader},
+            kwargs={
+                "stats": stats,
+                "hot_reloader": reloader,
+                "batch_coordinator": batch_coordinator,
+            },
             daemon=True, name=f"ai-{node_id}")
         disp = threading.Thread(
             target=_display_worker,
@@ -1121,6 +1408,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
     except KeyboardInterrupt:
         stop.set()
     stop.set()
+    batch_coordinator.stop(timeout=5.0)
 
     for node_id, streamer, ai, disp, counter in workers:
         ai.join(timeout=5.0)
