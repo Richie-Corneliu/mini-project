@@ -35,7 +35,8 @@ def test_export_csv_headers_and_rows():
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/csv")
         date_wib = today_wib()
-        assert (f'laporan_lalin_csv_node_{date_wib}.csv'
+        yyyy, mm, dd = date_wib.split("-")
+        assert (f'laporan_counting_csv_node_{dd}-{mm}-{yyyy}.csv'
                 in resp.headers["content-disposition"])
         assert resp.content.startswith(b"\xef\xbb\xbf")
 
@@ -71,6 +72,9 @@ def test_export_csv_offline_registered_node_returns_zero_csv(monkeypatch):
     )
     resp = client.get("/api/v1/export-csv/offline_reg_node")
     assert resp.status_code == 200
+    date_wib = today_wib()
+    yyyy, mm, dd = date_wib.split("-")
+    assert f"laporan_counting_Simpang_Offline_{dd}-{mm}-{yyyy}.csv" in resp.headers["content-disposition"]
     rows = _rows(resp.text)
     assert len(rows) == 98
     assert rows[1] == ["00:00 - 00:15", "0", "0", "0", "0"]
@@ -104,7 +108,7 @@ def test_export_csv_historical_date_query(tmp_path):
     try:
         resp = client.get(f"/api/v1/export-csv/hist_node?date={arch_date}")
         assert resp.status_code == 200
-        assert f"laporan_lalin_hist_node_{arch_date}.csv" in resp.headers["content-disposition"]
+        assert f"laporan_counting_hist_node_10-11-2026.csv" in resp.headers["content-disposition"]
         rows = _rows(resp.text)
         assert len(rows) == 98
         by_label = {r[0]: r[1:] for r in rows[1:97]}

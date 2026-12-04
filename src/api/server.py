@@ -2,6 +2,7 @@
 for the Command Center WebGIS. One worker thread per CCTV node calls the
 setters below; the frontend polls /api/v1/traffic-data and opens
 /api/v1/video-feed/{node_id} per selected node."""
+import copy
 import csv
 import hmac
 import io
@@ -19,6 +20,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
+from src.stream.video_streamer import redact_url
 from src.utils.stats_store import (
     StatsStore,
     all_slot_keys,
@@ -26,7 +28,12 @@ from src.utils.stats_store import (
     normalize_node,
     today_wib,
 )
-from src.utils.zone_store import persist_zone
+from src.utils.zone_store import (
+    create_node_entry,
+    delete_node_entry,
+    persist_zone,
+    update_node_entry,
+)
 
 # Credentials live in .env (gitignored), never in nodes.yaml. Loading here
 # covers every entry point that imports the server; main.py also imports it.
@@ -62,6 +69,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 # Status dianggap OFFLINE bila worker tidak update lebih dari ini (detik)
@@ -90,6 +98,7 @@ COMMAND_QUEUE = {}
 _node_frame_sizes = {}
 _zone_update_hook = None
 _zone_store_path = None
+_node_lifecycle_hooks = {"create": None, "update": None, "delete": None}
 app.state.zone_update_hook = None
 app.state.apply_node_zones = None
 
@@ -102,6 +111,24 @@ def register_zone_update_hook(hook, nodes_path=None) -> None:
         _zone_store_path = Path(nodes_path) if nodes_path else None
         app.state.zone_update_hook = hook
         app.state.apply_node_zones = hook
+
+
+def register_node_lifecycle_hooks(
+    on_create=None, on_update=None, on_delete=None, nodes_path=None
+) -> None:
+    """Register live multi-node worker lifecycle callbacks on the API server."""
+    global _zone_store_path
+    with _lock:
+        _node_lifecycle_hooks["create"] = on_create
+        _node_lifecycle_hooks["update"] = on_update
+        _node_lifecycle_hooks["delete"] = on_delete
+        if nodes_path is not None:
+            _zone_store_path = Path(nodes_path)
+
+
+def _nodes_path() -> Optional[Path]:
+    with _lock:
+        return _zone_store_path
 
 
 def set_node_frame_size(node_id: str, width: int, height: int) -> None:
@@ -154,7 +181,7 @@ def _blank_state():
 
 def _registry():
     """nodes.yaml dibaca segar tiap request: node baru muncul tanpa restart."""
-    return {n["id"]: n for n in load_node_registry()}
+    return {n["id"]: n for n in load_node_registry(_nodes_path())}
 
 
 # Global State per node (ditulis worker AI, dibaca endpoint JSON)
@@ -169,6 +196,8 @@ _frame_seqs = {}
 # MJPEG penuh, sisanya melewatkannya agar GPU/CPU tidak bekerja untuk stream
 # yang tidak dilihat.
 ACTIVE_FOCUS_NODE = None
+PREVIEW_TTL_SEC = 3.0
+_preview_expires: dict[str, float] = {}
 _focus_lock = threading.Lock()
 
 
@@ -321,6 +350,39 @@ def get_active_focus():
         return ACTIVE_FOCUS_NODE
 
 
+def touch_preview_focus(node_id: str, ttl_sec: float = PREVIEW_TTL_SEC) -> None:
+    """Extend temporary hover-preview render eligibility without changing ACTIVE_FOCUS_NODE."""
+    if not node_id or node_id == "none":
+        return
+    exp = time.monotonic() + max(0.2, float(ttl_sec))
+    with _focus_lock:
+        _preview_expires[node_id] = exp
+
+
+def clear_preview_focus(node_id: Optional[str] = None) -> None:
+    """Clear temporary hover-preview eligibility for one node or all nodes."""
+    with _focus_lock:
+        if node_id is None or node_id == "none":
+            _preview_expires.clear()
+        else:
+            _preview_expires.pop(node_id, None)
+
+
+def is_preview_focused(node_id: str, now: Optional[float] = None) -> bool:
+    """True if `node_id` currently has an unexpired hover-preview stream."""
+    cur = time.monotonic() if now is None else float(now)
+    with _focus_lock:
+        expired = [nid for nid, exp in _preview_expires.items() if exp <= cur]
+        for nid in expired:
+            _preview_expires.pop(nid, None)
+        return _preview_expires.get(node_id, 0.0) > cur
+
+
+def is_node_render_active(node_id: str) -> bool:
+    """True when a node is the main active focus or has an active hover preview."""
+    return get_active_focus() == node_id or is_preview_focused(node_id)
+
+
 def _compute_avg_per_hour(
     total: int,
     slot_counts: dict,
@@ -423,6 +485,31 @@ def root():
             "nodes": list(_registry())}
 
 
+def _public_node_config(node: dict) -> dict:
+    src = node.get("source")
+    redacted = redact_url(_expand_source(src)) if src is not None else ""
+    return {
+        "id": node.get("id"),
+        "nama": node.get("nama", node.get("id")),
+        "lat": node.get("lat"),
+        "lng": node.get("lng"),
+        "source": redacted,
+        "truck_min_area": node.get("truck_min_area"),
+        "scale_far": node.get("scale_far"),
+        "scale_near": node.get("scale_near"),
+        "truck_min_height_ratio": node.get("truck_min_height_ratio"),
+        "allowed_directions": node.get("allowed_directions"),
+        "zones": node.get("zones", []),
+    }
+
+
+def _expanded_node_copy(node: dict) -> dict:
+    out = copy.deepcopy(node)
+    if "source" in out:
+        out["source"] = _expand_source(out["source"])
+    return out
+
+
 @app.get("/api/v1/nodes")
 def get_nodes():
     """Identitas node dari nodes.yaml, dibaca segar tiap request.
@@ -431,12 +518,82 @@ def get_nodes():
     file yang diedit langsung terlihat tanpa restart server.
     """
     reg = _registry()
-    return {"nodes": [
-        {"id": nid, "nama": reg.get("nama", nid),
-         "lat": reg.get("lat"), "lng": reg.get("lng"),
-         "zones": reg.get("zones", [])}
-        for nid, reg in reg.items()
-    ]}
+    return {"nodes": [_public_node_config(node) for node in reg.values()]}
+
+
+@app.post("/api/v1/nodes", status_code=201, dependencies=[Depends(_require_api_key)])
+def create_node(payload: dict = Body(...)):
+    """Tambah simpang baru ke nodes.yaml dan hidupkan worker jika --multi aktif."""
+    path = _nodes_path()
+    try:
+        saved = create_node_entry(payload, path=path)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 409 if "duplicate node id" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    seed_node_data(saved["id"], {})
+    with _lock:
+        on_create = _node_lifecycle_hooks.get("create")
+    if on_create is not None:
+        on_create(_expanded_node_copy(saved))
+    return {"node": _public_node_config(saved)}
+
+
+@app.put("/api/v1/nodes/{node_id}", dependencies=[Depends(_require_api_key)])
+def update_node(node_id: str, payload: dict = Body(...)):
+    """Perbarui konfigurasi simpang di nodes.yaml dan runtime worker."""
+    path = _nodes_path()
+
+    def _matches_redacted(old_src, new_text: str) -> bool:
+        return redact_url(_expand_source(old_src)) == new_text
+
+    try:
+        saved, source_changed = update_node_entry(
+            node_id, payload, path=path, redacted_source_matcher=_matches_redacted
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Node {node_id} not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with _lock:
+        on_update = _node_lifecycle_hooks.get("update")
+    if on_update is not None:
+        on_update(node_id, _expanded_node_copy(saved), source_changed=source_changed)
+    return {"node": _public_node_config(saved), "source_changed": source_changed}
+
+
+@app.delete("/api/v1/nodes/{node_id}", dependencies=[Depends(_require_api_key)])
+def delete_node(node_id: str):
+    """Hapus simpang dari nodes.yaml, hentikan worker, dan bersihkan state API."""
+    global ACTIVE_FOCUS_NODE
+    path = _nodes_path()
+    try:
+        delete_node_entry(node_id, path=path)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Node {node_id} not found") from exc
+
+    with _lock:
+        on_delete = _node_lifecycle_hooks.get("delete")
+    if on_delete is not None:
+        on_delete(node_id)
+
+    clear_commands(node_id)
+    clear_preview_focus(node_id)
+    with _lock:
+        nodes_state.pop(node_id, None)
+        latest_frames.pop(node_id, None)
+        _frame_seqs.pop(node_id, None)
+        _node_frame_sizes.pop(node_id, None)
+        _last_reconnect_mark.pop(node_id, None)
+
+    remaining = _registry()
+    with _focus_lock:
+        if ACTIVE_FOCUS_NODE == node_id:
+            ACTIVE_FOCUS_NODE = next(iter(remaining), None)
+        new_focus = ACTIVE_FOCUS_NODE
+    return {"deleted": node_id, "active_focus": new_focus}
 
 
 @app.get("/api/v1/history/dates")
@@ -525,6 +682,21 @@ def set_focus(node_id: str):
     return {"focus": current}
 
 
+@app.post("/api/v1/preview-focus/{node_id}")
+def preview_focus(
+    node_id: str,
+    ttl: float = Query(default=PREVIEW_TTL_SEC, ge=0.5, le=15.0),
+):
+    """Perpanjang preview hover sementara (TTL auto-expire) tanpa mengubah ACTIVE_FOCUS_NODE."""
+    if node_id == "none":
+        clear_preview_focus()
+        return {"preview": None}
+    if node_id not in _registry() and node_id not in nodes_state:
+        raise HTTPException(status_code=404, detail=f"unknown node {node_id}")
+    touch_preview_focus(node_id, ttl)
+    return {"preview": node_id, "ttl": ttl}
+
+
 @app.post("/api/v1/control/{node_id}/{action}", dependencies=[Depends(_require_api_key)])
 def control_node(node_id: str, action: str,
                  payload: Optional[dict] = Body(default=None)):
@@ -581,24 +753,35 @@ def control_node(node_id: str, action: str,
     return {"node_id": node_id, "action": action, "queued": True, "applied": applied}
 
 
-def generate_video_stream(node_id: str, keepalive_sec: float = 1.0):
+def generate_video_stream(node_id: str, keepalive_sec: float = 1.0, preview: bool = False):
     last_seq = None
     last_bytes = None
     last_sent_at = 0.0
-    while True:
-        with _lock:
-            jpg = latest_frames.get(node_id)
-            seq = _frame_seqs.get(node_id)
-        now = time.monotonic()
-        if jpg is not None:
-            changed = (seq != last_seq) if seq is not None else (jpg is not last_bytes)
-            if changed or (now - last_sent_at >= keepalive_sec):
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n')
-                last_seq = seq
-                last_bytes = jpg
-                last_sent_at = now
-        time.sleep(0.04)  # ~25 FPS stream
+    last_preview_touch = 0.0
+    if preview:
+        touch_preview_focus(node_id)
+        last_preview_touch = time.monotonic()
+    try:
+        while True:
+            now = time.monotonic()
+            if preview and now - last_preview_touch >= 1.0:
+                touch_preview_focus(node_id)
+                last_preview_touch = now
+            with _lock:
+                jpg = latest_frames.get(node_id)
+                seq = _frame_seqs.get(node_id)
+            if jpg is not None:
+                changed = (seq != last_seq) if seq is not None else (jpg is not last_bytes)
+                if changed or (now - last_sent_at >= keepalive_sec):
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n')
+                    last_seq = seq
+                    last_bytes = jpg
+                    last_sent_at = now
+            time.sleep(0.04)  # ~25 FPS stream
+    finally:
+        if preview:
+            clear_preview_focus(node_id)
 
 
 def _node_doc_to_export_state(raw_node: dict) -> dict:
@@ -634,6 +817,22 @@ def _resolve_export_state(node_id: str, target_date: str, reg_map: dict) -> dict
     if node_id in reg_map:
         return _blank_state()
     raise HTTPException(status_code=404, detail="Node not found")
+
+
+def _sanitize_csv_name(nama: Optional[str], fallback: str) -> str:
+    raw = str(nama or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_")
+    if cleaned:
+        return cleaned
+    fb = re.sub(r"[^A-Za-z0-9]+", "_", str(fallback or "node")).strip("_")
+    return fb or "node"
+
+
+def _format_csv_date(iso_date: str) -> str:
+    if _DATE_RE.match(iso_date or ""):
+        yyyy, mm, dd = iso_date.split("-")
+        return f"{dd}-{mm}-{yyyy}"
+    return str(iso_date)
 
 
 @app.get("/api/v1/export-csv/{node_id}")
@@ -673,20 +872,27 @@ def export_node_csv(node_id: str, date: Optional[str] = Query(default=None)):
     grand = max(slot_tot, tm + tb + tt)
     writer.writerow(["TOTAL", tm, tb, tt, grand])
 
+    node_nama = (reg_map.get(node_id) or {}).get("nama")
+    safe_name = _sanitize_csv_name(node_nama, node_id)
+    date_ddmmyyyy = _format_csv_date(target_date)
+    filename = f"laporan_counting_{safe_name}_{date_ddmmyyyy}.csv"
+
     return Response(
         content=buf.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition":
-                 f'attachment; filename="laporan_lalin_{node_id}_{target_date}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
 @app.get("/api/v1/video-feed/{node_id}")
-def video_feed(node_id: str):
+def video_feed(node_id: str, preview: int = Query(default=0)):
     """Endpoint Video Stream MJPEG untuk elemen <img> pada WebGIS"""
     if node_id not in _registry() and node_id not in nodes_state:
         raise HTTPException(status_code=404, detail=f"unknown node {node_id}")
+    is_preview = bool(preview)
+    if is_preview:
+        touch_preview_focus(node_id)
     return StreamingResponse(
-        generate_video_stream(node_id),
+        generate_video_stream(node_id, preview=is_preview),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )

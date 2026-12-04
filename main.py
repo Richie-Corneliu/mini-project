@@ -33,11 +33,11 @@ import uvicorn
 import yaml
 
 from src.api.server import (_expand_source, app, clear_commands,
-                             get_active_focus, mark_node_reconnecting,
-                             pop_command, register_stats_store,
-                             register_zone_update_hook, seed_node_data,
-                             set_latest_frame, set_node_frame_size,
-                             update_node_data)
+                             is_node_render_active, mark_node_reconnecting,
+                             pop_command, register_node_lifecycle_hooks,
+                             register_stats_store, register_zone_update_hook,
+                             seed_node_data, set_latest_frame,
+                             set_node_frame_size, update_node_data)
 from src.core.detector import Detector, centroids
 from src.core.zone_counter import ZoneCounter
 from src.stream.video_streamer import VideoStreamer, redact_url
@@ -238,6 +238,12 @@ class ConfigHotReloader:
             self._last_node_polygons[key] = _polygon_signature(
                 counter.zones if counter is not None else []
             )
+
+    def unregister_node(self, node_id) -> None:
+        with self._lock:
+            key = str(node_id)
+            self._nodes.pop(key, None)
+            self._last_node_polygons.pop(key, None)
 
     def apply_node_zones(self, node_id: str, zones,
                          frame_width: int | None = None,
@@ -902,7 +908,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                              ev["class_name"], ev["track_id"], ev["confidence"],
                              ev["zone"], counter.total)
 
-        focused = force_focus or get_active_focus() == node_id
+        focused = force_focus or is_node_render_active(node_id)
         if focused or writer is not None:
             snap = None
             if len(dets) and dets.tracker_id is not None:
@@ -1339,13 +1345,10 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         stop_event=stop,
     ).start()
 
-    workers = []
-    for n in nodes:
-        node_id = n["id"]
-        source = _expand_source(n.get("source") or sc["source"])
-        zones = build_zones(n.get("zones") or zone_cfgs)
-        # Optional per-node detector tuning from nodes.yaml (camera tilt /
-        # distance differ per intersection); settings.yaml is the fallback.
+    workers: dict[str, dict] = {}
+    workers_lock = threading.Lock()
+
+    def _build_node_overrides(n: dict):
         det_over = {
             k: (bool(n[k]) if k == "perspective_scaling" else float(n[k]))
             for k in ("truck_min_area", "car_min_area", "truck_min_height_ratio",
@@ -1353,8 +1356,6 @@ def run_multi(cfg, nodes, duration=None, debug=False,
                       "scale_far", "scale_near")
             if k in n and n[k] is not None
         }
-        # Per-node counter tuning (min_displacement_px, car lock, flow gate)
-        # overrides settings.yaml; unknown node keys are ignored.
         counter_keys = set(cfg.get("counter", {})) | {
             "max_stale_frames", "allowed_directions", "flow_max_angle_deg",
             "truck_min_area", "truck_confirm_frames", "truck_min_height_ratio",
@@ -1362,23 +1363,40 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         }
         counter_cfg = {**cfg.get("counter", {}),
                        **{k: n[k] for k in counter_keys if k in n}}
+        return det_over, counter_cfg
+
+    def _sync_batch_size(count: int) -> None:
+        with batch_coordinator._cond:
+            batch_coordinator.max_batch = max(1, count)
+            batch_coordinator._cond.notify_all()
+
+    def _start_node(n: dict) -> None:
+        node_id = n["id"]
+        with workers_lock:
+            if node_id in workers:
+                return
+        source = _expand_source(n.get("source") or sc["source"])
+        zones = build_zones(n.get("zones") or zone_cfgs)
+        det_over, counter_cfg = _build_node_overrides(n)
         node_cfg = {**cfg, "detector": {**cfg["detector"], **det_over}, "counter": counter_cfg}
         streamer, counter, renderer = _build_pipeline(
             node_cfg, zones, source, debug)
-        det.configure_perspective_from_polygons(zones)
-        det_over["polygons"] = zones
+        with gpu_lock:
+            det.configure_perspective_from_polygons(zones)
+            det_over["polygons"] = zones
         reloader.register_node(node_id, counter, renderer, det_over)
         seed_counter(counter, stats.node(node_id))
         streamer.start()
         bus = FrameBus()
         prof = StageProfiler("node:" + node_id)
         reset_flag = {"v": False}
+        node_stop = threading.Event()
         t0 = time.monotonic()
 
         ai = threading.Thread(
             target=_ai_worker,
             args=(node_id, bus, streamer, det, counter, renderer, gpu_lock,
-                  stop, prof, reset_flag, t0, None, debug, True, False,
+                  node_stop, prof, reset_flag, t0, None, debug, True, False,
                   "logs", False, det_over),
             kwargs={
                 "stats": stats,
@@ -1388,33 +1406,111 @@ def run_multi(cfg, nodes, duration=None, debug=False,
             daemon=True, name=f"ai-{node_id}")
         disp = threading.Thread(
             target=_display_worker,
-            args=(node_id, streamer, bus, renderer, stop, prof,
+            args=(node_id, streamer, bus, renderer, node_stop, prof,
                   lambda out, nid=node_id: set_latest_frame(nid, out)),
-            kwargs={"focused": lambda _nid: get_active_focus() == _nid},
+            kwargs={"focused": is_node_render_active},
             daemon=True, name=f"disp-{node_id}")
+        with workers_lock:
+            workers[node_id] = {
+                "node_id": node_id,
+                "streamer": streamer,
+                "ai": ai,
+                "disp": disp,
+                "counter": counter,
+                "renderer": renderer,
+                "det_over": det_over,
+                "stop": node_stop,
+            }
+            n_active = len(workers)
+        _sync_batch_size(n_active)
         ai.start()
         disp.start()
-        workers.append((node_id, streamer, ai, disp, counter))
         log.info("node %s: streaming %s", node_id, redact_url(source))
+
+    def _stop_node(node_id: str) -> None:
+        with workers_lock:
+            entry = workers.pop(node_id, None)
+            n_active = len(workers)
+        if entry is None:
+            return
+        _sync_batch_size(n_active)
+        entry["stop"].set()
+        entry["ai"].join(timeout=3.0)
+        entry["disp"].join(timeout=3.0)
+        entry["streamer"].stop()
+        reloader.unregister_node(node_id)
+        stats.record(node_id, entry["counter"])
+        log.info("node %s stopped (counted=%d)", node_id, entry["counter"].total)
+
+    def _update_node(node_id: str, n: dict, source_changed: bool = False) -> None:
+        if source_changed:
+            _stop_node(node_id)
+            _start_node(n)
+            return
+        with workers_lock:
+            entry = workers.get(node_id)
+        if entry is None:
+            _start_node(n)
+            return
+        det_over, counter_cfg = _build_node_overrides(n)
+        with gpu_lock:
+            entry["det_over"].clear()
+            entry["det_over"].update(det_over)
+        entry["counter"].update_thresholds(
+            min_displacement_px=counter_cfg.get("min_displacement_px"),
+            allowed_directions=counter_cfg.get("allowed_directions"),
+            flow_max_angle_deg=counter_cfg.get("flow_max_angle_deg"),
+            ghost_ttl_frames=counter_cfg.get("ghost_ttl_frames"),
+            ghost_radius_px=counter_cfg.get("ghost_radius_px"),
+            truck_min_area=counter_cfg.get("truck_min_area"),
+            truck_confirm_frames=counter_cfg.get("truck_confirm_frames"),
+            truck_min_height_ratio=counter_cfg.get("truck_min_height_ratio"),
+            scale_far=det_over.get("scale_far"),
+            scale_near=det_over.get("scale_near"),
+            min_track_frames=counter_cfg.get("min_track_frames"),
+        )
+        if entry["renderer"] is not None:
+            if "car_min_area" in det_over:
+                entry["renderer"].car_min_area = float(det_over["car_min_area"])
+            if "truck_min_area" in det_over:
+                entry["renderer"].truck_min_area = float(det_over["truck_min_area"])
+        if n.get("zones"):
+            reloader.apply_node_zones(node_id, n["zones"])
+        log.info("node %s updated in-place", node_id)
+
+    for n in nodes:
+        _start_node(n)
+    register_node_lifecycle_hooks(
+        on_create=_start_node,
+        on_update=_update_node,
+        on_delete=_stop_node,
+        nodes_path=nodes_path,
+    )
 
     try:
         while not stop.is_set():
             if duration and time.monotonic() - t_run > duration:
                 break
-            if all(not ai.is_alive() and not disp.is_alive()
-                   for _, _, ai, disp, _ in workers):
+            with workers_lock:
+                snap = list(workers.values())
+            if snap and all(not w["ai"].is_alive() and not w["disp"].is_alive() for w in snap):
                 break
             time.sleep(0.5)
     except KeyboardInterrupt:
         stop.set()
     stop.set()
+    register_node_lifecycle_hooks(None, None, None)
+    with workers_lock:
+        snap = list(workers.values())
+    for w in snap:
+        w["stop"].set()
     batch_coordinator.stop(timeout=5.0)
 
-    for node_id, streamer, ai, disp, counter in workers:
-        ai.join(timeout=5.0)
-        disp.join(timeout=5.0)
-        streamer.stop()
-        log.info("node %s done: counted=%d", node_id, counter.total)
+    for w in snap:
+        w["ai"].join(timeout=5.0)
+        w["disp"].join(timeout=5.0)
+        w["streamer"].stop()
+        log.info("node %s done: counted=%d", w["node_id"], w["counter"].total)
     register_zone_update_hook(None)
     register_stats_store(None)
     with _ACTIVE_RELOADER_LOCK:

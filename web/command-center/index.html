@@ -9,20 +9,24 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+        rel="stylesheet" media="print" onload="this.media='all'">
+  <noscript>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  </noscript>
 
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
         crossorigin="">
   <!-- ?v= busts the browser cache on each edit; bump it when css/js changes -->
-  <link rel="stylesheet" href="css/style.css?v=13">
+  <link rel="stylesheet" href="css/style.css?v=15">
 </head>
 <body>
 
   <header class="topbar">
     <div class="brand">
       <div class="brand-emblem" aria-hidden="true">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ikon CCTV Dishub">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M3 6.5L18.5 10.6L17.8 12.6L2.4 8.5L3 6.5Z" fill="currentColor"/>
           <path d="M4.2 9.4L17 12.8L15.1 18.2L3.2 15C2.5 14.8 2.1 14 2.3 13.3L3.4 10C3.5 9.5 3.9 9.3 4.2 9.4Z" fill="currentColor"/>
           <circle cx="18.3" cy="15.8" r="2.7" fill="currentColor"/>
@@ -35,7 +39,7 @@
         <div class="brand-title-row">
           <h1>SMART ATCS BANYUMAS</h1>
           <span class="live-badge" id="live-badge">
-            <span class="live-dot"></span>
+            <span class="live-dot" aria-hidden="true"></span>
             <span id="live-badge-text">COMMAND CENTER - LIVE</span>
           </span>
         </div>
@@ -48,15 +52,14 @@
         <time id="clock-time" datetime="">--:--:--</time>
         <span id="clock-date">Memuat tanggal</span>
       </div>
-      <div class="sys-status" id="sys-status">
-        <span class="sys-dot"></span>ONLINE
-      </div>
     </div>
   </header>
 
   <main class="stage">
-
-    <!-- ================= VIEW 1: WebGIS Overview ================= -->
+    <div class="conn-error-banner" id="conn-error-banner" role="alert" hidden>
+      <span id="conn-error-text">Koneksi backend terputus.</span>
+      <button type="button" class="conn-retry-btn" id="conn-retry-btn">Coba Lagi</button>
+    </div>
 
     <section class="view is-visible" id="view-map" aria-label="Peta sebaran simpang">
 
@@ -72,39 +75,50 @@
         <button type="button" class="filter-chip" data-filter="CONGESTED" aria-pressed="false">
           <i class="fdot st-PADAT" aria-hidden="true"></i><i class="fdot st-MACET" aria-hidden="true"></i>Padat / Macet <span class="filter-count" id="filter-count-congested">0</span>
         </button>
+        <span class="filter-sep" aria-hidden="true"></span>
+        <button type="button" class="btn-manage-nodes" id="btn-manage-nodes" title="Tambah, ubah, atau hapus simpang CCTV">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>Kelola Simpang</span>
+        </button>
       </div>
 
-      <article class="map-preview-card" id="map-preview-card" aria-label="Pratinjau simpang terpilih" hidden>
-        <header class="preview-head">
-          <div class="preview-title-wrap">
-            <h3 class="preview-name" id="preview-name">&mdash;</h3>
-            <span class="status-pill st-LANCAR" id="preview-status">LANCAR</span>
-          </div>
-          <button type="button" class="preview-close" id="preview-close-btn" aria-label="Tutup pratinjau">&times;</button>
-        </header>
-        <div class="preview-occ-row">
-          <span>Okupansi Zona</span>
-          <strong class="preview-occ-val" id="preview-occ-val">0%</strong>
+      <div class="map-pick-banner" id="map-pick-banner" role="status" aria-live="polite" hidden>
+        <div class="pick-banner-text">
+          <span class="pick-banner-dot" aria-hidden="true"></span>
+          <span>Klik titik lokasi simpang di peta, tekan Esc untuk batal</span>
+          <code class="pick-coord-readout" id="pick-coord-readout">Belum dipilih</code>
         </div>
-        <div class="preview-occ-track" aria-hidden="true">
-          <div class="preview-occ-fill st-LANCAR" id="preview-occ-fill"></div>
+        <div class="pick-banner-actions">
+          <button type="button" class="pick-btn pick-confirm" id="pick-confirm-btn" disabled>Gunakan Titik Ini</button>
+          <button type="button" class="pick-btn pick-cancel" id="pick-cancel-btn">Batal</button>
         </div>
-        <div class="preview-counts">
-          <div class="preview-count-item pc-motor">
-            <strong id="preview-motor">0</strong>
+      </div>
+
+      <div class="marker-hover-popup" id="marker-hover-popup" role="tooltip" aria-hidden="true" hidden>
+        <div class="hover-head">
+          <strong class="hover-name" id="hover-node-name">-</strong>
+          <span class="status-pill st-OFFLINE" id="hover-stream-badge">OFFLINE</span>
+        </div>
+        <div class="hover-video-wrap" id="hover-video-wrap">
+          <span class="hover-video-empty" id="hover-video-empty">Memuat pratinjau...</span>
+        </div>
+        <div class="hover-counts">
+          <div class="hover-count-cell hc-motor">
             <span>Motor</span>
+            <strong id="hover-motor">0</strong>
           </div>
-          <div class="preview-count-item pc-mobil">
-            <strong id="preview-mobil">0</strong>
+          <div class="hover-count-cell hc-mobil">
             <span>Mobil</span>
+            <strong id="hover-mobil">0</strong>
           </div>
-          <div class="preview-count-item pc-truk">
-            <strong id="preview-truk">0</strong>
+          <div class="hover-count-cell hc-truk">
             <span>Truk/Bus</span>
+            <strong id="hover-truk">0</strong>
           </div>
         </div>
-        <button type="button" class="preview-cta" id="preview-open-btn">Buka Analitik &rarr;</button>
-      </article>
+      </div>
 
       <div class="map-legend" aria-label="Keterangan status lalu lintas">
         <span class="legend-item st-LANCAR"><i></i>Lancar</span>
@@ -115,7 +129,10 @@
       <aside class="dashboard-menu" aria-label="Ringkasan status lalu lintas">
         <header class="menu-head">
           <h2>RINGKASAN SIMPANG</h2>
-          <span class="menu-count" id="menu-count">0 titik</span>
+          <div class="menu-head-actions">
+            <button type="button" class="menu-add-btn" id="btn-add-node-quick" title="Tambah simpang baru">+ Tambah</button>
+            <span class="menu-count" id="menu-count">0 titik</span>
+          </div>
         </header>
 
         <div class="menu-total">
@@ -140,11 +157,6 @@
             <span><i class="dot-mobil"></i>Mobil</span>
             <span><i class="dot-truk"></i>Truk/Bus</span>
           </div>
-          <div class="status-split" hidden aria-hidden="true">
-            <span class="split-seg st-LANCAR" id="split-LANCAR" data-status="LANCAR"></span>
-            <span class="split-seg st-PADAT" id="split-PADAT" data-status="PADAT"></span>
-            <span class="split-seg st-MACET" id="split-MACET" data-status="MACET"></span>
-          </div>
         </div>
 
         <div class="menu-list-head" aria-hidden="true">
@@ -152,20 +164,19 @@
           <span>VOLUME</span>
         </div>
 
-        <ul class="menu-list" id="menu-list"></ul>
+        <ul class="menu-list" id="menu-list">
+          <li class="menu-empty">Memuat data simpang...</li>
+        </ul>
 
         <p class="menu-hint">Pilih simpang pada kartu atau peta untuk membuka analitik CCTV.</p>
       </aside>
 
     </section>
 
-    <!-- ================= VIEW 2: Counting &amp; Analytics ============ -->
-
     <section class="view" id="view-count" aria-label="Analitik dan hitung kendaraan">
 
       <div class="count-layout">
 
-        <!-- Left column: 3-row collision-free video viewport -->
         <div class="count-main">
 
           <div class="viewport-header">
@@ -175,26 +186,22 @@
                 <span>Kembali ke Peta</span>
               </button>
               <span class="viewport-sep" aria-hidden="true"></span>
-              <h2 class="viewport-title" id="panel-place">&mdash;</h2>
+              <h2 class="viewport-title" id="panel-place">-</h2>
             </div>
             <div class="viewport-head-right" aria-label="Identitas kamera">
               <span class="cam-chip st-LANCAR" id="cam-chip">CAM 00</span>
-              <span class="viewport-live" id="viewport-live">
-                <span class="live-dot"></span>
-                <span id="viewport-live-text">LIVE</span>
-              </span>
             </div>
           </div>
 
           <div class="video-stage" id="video-stage">
-            <img class="stage-video" id="stage-video" alt="Siaran langsung CCTV simpang"
-                 decoding="async">
+            <img class="stage-video" id="stage-video" width="1280" height="720"
+                 alt="Siaran langsung CCTV simpang" decoding="async">
             <canvas id="zone-canvas" aria-label="Area gambar zona penghitungan"></canvas>
 
             <div class="stream-overlay" id="stream-overlay" role="status"
                  aria-live="polite" hidden>
               <span class="stream-spinner" aria-hidden="true"></span>
-              <span>Aliran CCTV terputus sementara &mdash; menyambungkan ulang...</span>
+              <span>Aliran CCTV terputus sementara, menyambungkan ulang...</span>
             </div>
           </div>
 
@@ -220,7 +227,6 @@
 
         </div>
 
-        <!-- Right column: 460px Dishub Institutional Dark analytics panel -->
         <aside class="analytics" aria-label="Panel analitik">
 
           <section class="metric-grid" aria-label="Hitungan kendaraan saat ini">
@@ -240,11 +246,6 @@
               <span class="metric-label">TRUK/BUS</span>
               <strong class="metric-val" id="count-truk">0</strong>
             </article>
-            <span hidden aria-hidden="true">
-              <b id="sum-motor">0</b>
-              <b id="sum-mobil">0</b>
-              <b id="sum-truk">0</b>
-            </span>
           </section>
 
           <section class="kpi-card" aria-label="Ringkasan rata-rata, puncak, dan okupansi">
@@ -252,7 +253,7 @@
               <div class="kpi-cell">
                 <span class="kpi-label">RATA-RATA / JAM</span>
                 <strong class="kpi-val" id="avg-hour">0</strong>
-                <small id="avg-basis" class="stat-sub">dari 0.2 jam aktif</small>
+                <small id="avg-basis" class="stat-sub">menunggu data sesi...</small>
               </div>
               <div class="kpi-cell">
                 <span class="kpi-label">PUNCAK</span>
@@ -375,9 +376,103 @@
 
   </main>
 
+  <div class="crud-modal" id="node-crud-modal" role="dialog" aria-modal="true" aria-labelledby="crud-modal-title" hidden>
+    <div class="crud-dialog">
+      <header class="crud-head">
+        <div>
+          <h2 id="crud-modal-title">KELOLA SIMPANG CCTV</h2>
+          <p class="crud-sub">Tambah, edit koordinat peta, atau hapus titik pantau ATCS</p>
+        </div>
+        <button type="button" class="crud-close-btn" id="crud-close-btn" aria-label="Tutup modal">&times;</button>
+      </header>
+      <div class="crud-body">
+        <div class="crud-list-pane">
+          <div class="crud-list-top">
+            <span>DAFTAR SIMPANG</span>
+            <button type="button" class="crud-new-btn" id="crud-new-btn">+ Simpang Baru</button>
+          </div>
+          <ul class="crud-node-list" id="crud-node-list"></ul>
+        </div>
+        <form class="crud-form" id="crud-node-form">
+          <div class="crud-form-head">
+            <h3 id="crud-form-title">Tambah Simpang Baru</h3>
+            <span class="crud-mode-pill" id="crud-mode-pill">BARU</span>
+          </div>
+          <div class="crud-row-2">
+            <label class="crud-field">
+              <span>Nama Simpang *</span>
+              <input type="text" id="crud-nama" required placeholder="cth. Simpang Karanglewas">
+            </label>
+            <label class="crud-field">
+              <span>ID Node (opsional)</span>
+              <input type="text" id="crud-id" placeholder="auto (node_XX)" pattern="[A-Za-z0-9_-]{1,48}">
+            </label>
+          </div>
+          <label class="crud-field">
+            <span>URL Stream (RTSP / HLS / Device) *</span>
+            <input type="text" id="crud-source" placeholder="rtsp://{user}:{pass}@10.26.110.xxx/h264/ch1/main/av_stream">
+            <small class="crud-hint" id="crud-source-hint">Kosongkan saat edit untuk mempertahankan URL/kredensial lama.</small>
+          </label>
+          <div class="crud-coord-header">
+            <span>Koordinat Peta *</span>
+            <button type="button" class="crud-pick-btn" id="crud-pick-map-btn">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>
+                <circle cx="12" cy="10" r="3"/>
+              </svg>
+              <span>Pilih Titik di Peta</span>
+            </button>
+          </div>
+          <div class="crud-row-2">
+            <label class="crud-field">
+              <span>Latitude</span>
+              <input type="number" step="0.000001" id="crud-lat" required placeholder="-7.424500">
+            </label>
+            <label class="crud-field">
+              <span>Longitude</span>
+              <input type="number" step="0.000001" id="crud-lng" required placeholder="109.230200">
+            </label>
+          </div>
+          <details class="crud-advanced">
+            <summary>Kalibrasi Perspektif &amp; Arah (Opsional)</summary>
+            <div class="crud-row-2">
+              <label class="crud-field">
+                <span>Truck Min Area (px&sup2;)</span>
+                <input type="number" step="100" id="crud-truck-area" placeholder="14000">
+              </label>
+              <label class="crud-field">
+                <span>Min Height Ratio</span>
+                <input type="number" step="0.005" min="0" max="1" id="crud-height-ratio" placeholder="0.06">
+              </label>
+            </div>
+            <div class="crud-row-2">
+              <label class="crud-field">
+                <span>Scale Far</span>
+                <input type="number" step="0.01" min="0.05" id="crud-scale-far" placeholder="0.45">
+              </label>
+              <label class="crud-field">
+                <span>Scale Near</span>
+                <input type="number" step="0.01" min="0.1" id="crud-scale-near" placeholder="1.85">
+              </label>
+            </div>
+            <label class="crud-field">
+              <span>Allowed Directions (koma, cth: up, down)</span>
+              <input type="text" id="crud-directions" placeholder="kosong = semua arah">
+            </label>
+          </details>
+          <p class="crud-status" id="crud-status" aria-live="polite"></p>
+          <div class="crud-form-actions">
+            <button type="button" class="crud-btn-secondary" id="crud-cancel-btn">Batal</button>
+            <button type="submit" class="crud-btn-primary" id="crud-submit-btn">Simpan Simpang</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-          crossorigin=""></script>
-  <script src="js/app.js?v=13"></script>
+          crossorigin="" defer></script>
+  <script src="js/app.js?v=15" defer></script>
 </body>
 </html>

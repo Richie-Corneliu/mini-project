@@ -1,15 +1,3 @@
-/* Smart ATCS Banyumas - Command Center
-   Node identity (markers + sidebar) comes from /api/v1/nodes, which reads
-   nodes.yaml fresh per request, so a new simpang appears without a redeploy.
-   /api/v1/traffic-data then overlays live counts on a 1.5s poll; markers,
-   preview card, and sidebar repaint from the same snapshot.
-
-   Two views share one page:
-     view-map    WebGIS overview, OpenStreetMap dark basemap + floating frosted drawer
-     view-count  fixed-height split screen: 3-row stream viewport (left),
-                 460px analytics console (right)
-*/
-
 "use strict";
 
 const MAP_CENTER = [-7.4245, 109.2302];
@@ -77,8 +65,6 @@ const NOTES = {
   MACET: "Kepadatan tinggi. Pengaturan simpang perlu dikoordinasikan.",
 };
 
-/* ---- DOM refs --------------------------------------------------- */
-
 const byId = (id) => document.getElementById(id);
 
 const el = {
@@ -87,11 +73,12 @@ const el = {
   feed: byId("stage-video"),
   backBtn: byId("back-btn"),
   camChip: byId("cam-chip"),
-  viewportLive: byId("viewport-live"),
-  viewportLiveText: byId("viewport-live-text"),
   liveBadge: byId("live-badge"),
   liveBadgeText: byId("live-badge-text"),
   streamOverlay: byId("stream-overlay"),
+  connErrorBanner: byId("conn-error-banner"),
+  connErrorText: byId("conn-error-text"),
+  connRetryBtn: byId("conn-retry-btn"),
 
   clockTime: byId("clock-time"),
   clockDate: byId("clock-date"),
@@ -100,17 +87,6 @@ const el = {
   filterCountAll: byId("filter-count-all"),
   filterCountLancar: byId("filter-count-lancar"),
   filterCountCongested: byId("filter-count-congested"),
-
-  previewCard: byId("map-preview-card"),
-  previewName: byId("preview-name"),
-  previewStatus: byId("preview-status"),
-  previewCloseBtn: byId("preview-close-btn"),
-  previewOccVal: byId("preview-occ-val"),
-  previewOccFill: byId("preview-occ-fill"),
-  previewMotor: byId("preview-motor"),
-  previewMobil: byId("preview-mobil"),
-  previewTruk: byId("preview-truk"),
-  previewOpenBtn: byId("preview-open-btn"),
 
   menuCount: byId("menu-count"),
   menuList: byId("menu-list"),
@@ -121,11 +97,6 @@ const el = {
     mobil: byId("class-split-mobil"),
     truk: byId("class-split-truk"),
   },
-  split: {
-    LANCAR: byId("split-LANCAR"),
-    PADAT: byId("split-PADAT"),
-    MACET: byId("split-MACET"),
-  },
 
   panelPlace: byId("panel-place"),
   resetCounterBtn: byId("reset-counter-btn"),
@@ -135,9 +106,6 @@ const el = {
   controlStatus: byId("control-status"),
   exportCsvBtn: byId("btn-export-csv"),
   sumTotal: byId("sum-total"),
-  sumMotor: byId("sum-motor"),
-  sumMobil: byId("sum-mobil"),
-  sumTruk: byId("sum-truk"),
 
   countMotor: byId("count-motor"),
   countMobil: byId("count-mobil"),
@@ -167,18 +135,70 @@ const el = {
   gaugeStatus: byId("gauge-status"),
   occLabel: byId("occ-label"),
   occNote: byId("occ-note"),
-};
 
-/* ---- State ------------------------------------------------------ */
+  manageNodesBtn: byId("btn-manage-nodes"),
+  addNodeQuickBtn: byId("btn-add-node-quick"),
+  mapPickBanner: byId("map-pick-banner"),
+  pickCoordReadout: byId("pick-coord-readout"),
+  pickConfirmBtn: byId("pick-confirm-btn"),
+  pickCancelBtn: byId("pick-cancel-btn"),
+
+  hoverPopup: byId("marker-hover-popup"),
+  hoverNodeName: byId("hover-node-name"),
+  hoverStreamBadge: byId("hover-stream-badge"),
+  hoverVideoWrap: byId("hover-video-wrap"),
+  hoverVideoEmpty: byId("hover-video-empty"),
+  hoverMotor: byId("hover-motor"),
+  hoverMobil: byId("hover-mobil"),
+  hoverTruk: byId("hover-truk"),
+
+  crudModal: byId("node-crud-modal"),
+  crudCloseBtn: byId("crud-close-btn"),
+  crudNewBtn: byId("crud-new-btn"),
+  crudNodeList: byId("crud-node-list"),
+  crudForm: byId("crud-node-form"),
+  crudFormTitle: byId("crud-form-title"),
+  crudModePill: byId("crud-mode-pill"),
+  crudNama: byId("crud-nama"),
+  crudId: byId("crud-id"),
+  crudSource: byId("crud-source"),
+  crudSourceHint: byId("crud-source-hint"),
+  crudLat: byId("crud-lat"),
+  crudLng: byId("crud-lng"),
+  crudPickMapBtn: byId("crud-pick-map-btn"),
+  crudTruckArea: byId("crud-truck-area"),
+  crudHeightRatio: byId("crud-height-ratio"),
+  crudScaleFar: byId("crud-scale-far"),
+  crudScaleNear: byId("crud-scale-near"),
+  crudDirections: byId("crud-directions"),
+  crudStatus: byId("crud-status"),
+  crudCancelBtn: byId("crud-cancel-btn"),
+  crudSubmitBtn: byId("crud-submit-btn"),
+};
 
 const nodes = new Map();
 const markers = new Map();
 let map = null;
 let selectedId = null;
-let previewNodeId = null;
-let previewPinned = false;
 let mapFilter = "ALL";
 let lastEscapeAt = 0;
+let initialLoaded = false;
+let backendError = null;
+
+let hoverDebounceTimer = null;
+let hoverNodeId = null;
+let hoverImgEl = null;
+
+let crudEditingId = null;
+let crudTriggerEl = null;
+const pickMode = {
+  active: false,
+  lat: null,
+  lng: null,
+  prevLat: "",
+  prevLng: "",
+  marker: null,
+};
 
 let todayWibDate = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 let selectedDate = null;
@@ -196,6 +216,7 @@ const STREAM_BADGE = {
   LIVE: { text: "COMMAND CENTER - LIVE", cls: "" },
   RECONNECTING: { text: "STREAM RECONNECTING...", cls: "status-reconnecting" },
   OFFLINE: { text: "STREAM OFFLINE", cls: "status-offline" },
+  ERROR: { text: "BACKEND OFFLINE", cls: "status-offline" },
 };
 
 function streamStatusOf(node) {
@@ -205,6 +226,7 @@ function streamStatusOf(node) {
 }
 
 function activeStreamStatus() {
+  if (backendError) return "ERROR";
   if (selectedId && nodes.has(selectedId)) {
     return streamStatusOf(nodes.get(selectedId));
   }
@@ -214,18 +236,19 @@ function activeStreamStatus() {
   return "OFFLINE";
 }
 
+function renderConnectionState() {
+  if (!el.connErrorBanner) return;
+  el.connErrorBanner.hidden = !backendError;
+  if (backendError && el.connErrorText) {
+    el.connErrorText.textContent = "Koneksi backend terputus: " + backendError;
+  }
+}
+
 function renderStreamHealth() {
   const status = activeStreamStatus();
   const meta = STREAM_BADGE[status] || STREAM_BADGE.OFFLINE;
   el.liveBadge.className = "live-badge" + (meta.cls ? " " + meta.cls : "");
   el.liveBadgeText.textContent = meta.text;
-  if (el.viewportLive) {
-    el.viewportLive.className = "viewport-live" + (meta.cls ? " " + meta.cls : "");
-    if (el.viewportLiveText) {
-      el.viewportLiveText.textContent =
-        status === "RECONNECTING" ? "RECONNECT" : status;
-    }
-  }
   el.streamOverlay.hidden = status !== "RECONNECTING";
 }
 
@@ -252,8 +275,6 @@ function escapeHtml(s) {
   })[c]);
 }
 
-/* ---- Map & Floating Preview ------------------------------------- */
-
 function initMap() {
   const prov = pickTileProvider();
   map = L.map("map", { center: MAP_CENTER, zoom: MAP_ZOOM });
@@ -264,20 +285,18 @@ function initMap() {
   };
   if (prov.subdomains) tileOpts.subdomains = prov.subdomains;
   L.tileLayer(prov.url, tileOpts).addTo(map);
-  map.on("click", () => closePreviewCard());
+  map.on("movestart zoomstart dragstart", () => hideHoverPreview());
 }
 
-function markerIcon(node, isSelected, isFilteredOut) {
+function markerIcon(node, isFilteredOut) {
   const cls = [
     "veh-marker",
     stClass(node),
-    isSelected ? "is-selected" : "",
     isFilteredOut ? "is-filtered-out" : "",
   ].filter(Boolean).join(" ");
   return L.divIcon({
     className: cls,
     html:
-      '<div class="ping"></div><div class="ping ping-2"></div>' +
       '<div class="core"></div>' +
       '<div class="pin-label">' + escapeHtml(node.nama) + "</div>",
     iconSize: [44, 44],
@@ -285,57 +304,96 @@ function markerIcon(node, isSelected, isFilteredOut) {
   });
 }
 
-function renderPreviewCard() {
-  if (!el.previewCard) return;
-  const node = previewNodeId ? nodes.get(previewNodeId) : null;
-  if (!node) {
-    el.previewCard.hidden = true;
+function positionHoverPopup(node) {
+  if (!map || !el.hoverPopup || !el.viewMap || node.lat == null || node.lng == null) return;
+  const pt = map.latLngToContainerPoint([node.lat, node.lng]);
+  const vw = el.viewMap.clientWidth || 1280;
+  const vh = el.viewMap.clientHeight || 720;
+  const pw = 288;
+  const ph = 265;
+  let left = pt.x + 22;
+  if (left + pw > vw - 14) left = pt.x - pw - 22;
+  left = Math.max(12, Math.min(vw - pw - 12, left));
+  let top = pt.y - Math.round(ph * 0.45);
+  top = Math.max(64, Math.min(vh - ph - 14, top));
+  el.hoverPopup.style.left = Math.round(left) + "px";
+  el.hoverPopup.style.top = Math.round(top) + "px";
+}
+
+function updateHoverPreviewMeta(node) {
+  if (!el.hoverPopup || !node) return;
+  const st = streamStatusOf(node);
+  const badgeCls = st === "LIVE"
+    ? "st-LANCAR"
+    : (st === "RECONNECTING" ? "st-PADAT" : "st-OFFLINE");
+  el.hoverNodeName.textContent = node.nama || node.id;
+  el.hoverStreamBadge.textContent = st;
+  el.hoverStreamBadge.className = "status-pill " + badgeCls;
+  el.hoverMotor.textContent = fmtNum(node.motor);
+  el.hoverMobil.textContent = fmtNum(node.mobil);
+  el.hoverTruk.textContent = fmtNum(node.truk);
+}
+
+function showHoverPreview(nodeId) {
+  if (pickMode.active || !el.hoverPopup || !el.hoverVideoWrap) return;
+  const node = nodes.get(nodeId);
+  if (!node) return;
+  if (hoverNodeId === nodeId && hoverImgEl) {
+    updateHoverPreviewMeta(node);
+    positionHoverPopup(node);
     return;
   }
-  const st = rawStatus(node);
-  const cls = stClass(node);
-  const occ = Math.max(0, Math.min(100, Number(node.occupancy) || 0));
+  hideHoverPreview();
+  hoverNodeId = nodeId;
+  updateHoverPreviewMeta(node);
+  positionHoverPopup(node);
 
-  el.previewName.textContent = node.nama;
-  el.previewStatus.textContent = st;
-  el.previewStatus.className = "status-pill " + cls;
-  el.previewOccVal.textContent = occ + "%";
-  el.previewOccFill.style.width = occ + "%";
-  el.previewOccFill.className = "preview-occ-fill " + cls;
-  el.previewMotor.textContent = fmtNum(node.motor);
-  el.previewMobil.textContent = fmtNum(node.mobil);
-  el.previewTruk.textContent = fmtNum(node.truk);
-  el.previewCard.hidden = false;
+  if (el.hoverVideoEmpty) {
+    el.hoverVideoEmpty.textContent = "Memuat pratinjau...";
+    el.hoverVideoEmpty.hidden = false;
+  }
+  const img = document.createElement("img");
+  img.className = "hover-video-img";
+  img.alt = "Pratinjau langsung " + (node.nama || nodeId);
+  img.decoding = "async";
+  img.onload = () => {
+    if (el.hoverVideoEmpty) el.hoverVideoEmpty.hidden = true;
+  };
+  img.onerror = () => {
+    if (el.hoverVideoEmpty) {
+      el.hoverVideoEmpty.textContent = "Aliran pratinjau tidak tersedia";
+      el.hoverVideoEmpty.hidden = false;
+    }
+  };
+  img.src = API_BASE + "/video-feed/" + encodeURIComponent(nodeId) +
+    "?preview=1&t=" + Date.now();
+  el.hoverVideoWrap.appendChild(img);
+  hoverImgEl = img;
+  el.hoverPopup.hidden = false;
+  el.hoverPopup.setAttribute("aria-hidden", "false");
 }
 
-function openPreviewCard(id, pin) {
-  if (!nodes.has(id)) return;
-  previewNodeId = id;
-  if (pin) previewPinned = true;
-  renderPreviewCard();
-  upsertMarkers();
-  renderMenu();
-}
-
-function closePreviewCard() {
-  previewNodeId = null;
-  previewPinned = false;
-  renderPreviewCard();
-  upsertMarkers();
-  renderMenu();
-}
-
-if (el.previewCloseBtn) {
-  el.previewCloseBtn.addEventListener("click", (event) => {
-    event.stopPropagation();
-    closePreviewCard();
-  });
-}
-
-if (el.previewOpenBtn) {
-  el.previewOpenBtn.addEventListener("click", () => {
-    if (previewNodeId) openCounting(previewNodeId);
-  });
+function hideHoverPreview() {
+  if (hoverDebounceTimer) {
+    clearTimeout(hoverDebounceTimer);
+    hoverDebounceTimer = null;
+  }
+  hoverNodeId = null;
+  if (hoverImgEl) {
+    hoverImgEl.onload = null;
+    hoverImgEl.onerror = null;
+    hoverImgEl.src = "";
+    hoverImgEl.remove();
+    hoverImgEl = null;
+  }
+  if (el.hoverPopup) {
+    el.hoverPopup.hidden = true;
+    el.hoverPopup.setAttribute("aria-hidden", "true");
+  }
+  if (el.hoverVideoEmpty) {
+    el.hoverVideoEmpty.textContent = "Memuat pratinjau...";
+    el.hoverVideoEmpty.hidden = false;
+  }
 }
 
 function upsertMarkers() {
@@ -345,14 +403,13 @@ function upsertMarkers() {
     if (node.lat == null || node.lng == null) return;
 
     const status = stClass(node);
-    const isSel = node.id === previewNodeId;
     const isOut = !matchesMapFilter(node);
-    const iconKey = status + "|" + (isSel ? "1" : "0") + "|" + (isOut ? "1" : "0");
+    const iconKey = status + "|" + (isOut ? "1" : "0") + "|" + (node.nama || "");
     const existing = markers.get(node.id);
 
     if (!existing) {
       const marker = L.marker([node.lat, node.lng], {
-        icon: markerIcon(node, isSel, isOut),
+        icon: markerIcon(node, isOut),
         riseOnHover: true,
         keyboard: true,
         title: node.nama,
@@ -360,17 +417,31 @@ function upsertMarkers() {
       });
 
       marker.on("mouseover", () => {
-        if (!previewPinned) openPreviewCard(node.id, false);
+        if (pickMode.active) return;
+        if (hoverDebounceTimer) clearTimeout(hoverDebounceTimer);
+        hoverDebounceTimer = setTimeout(() => {
+          hoverDebounceTimer = null;
+          showHoverPreview(node.id);
+        }, 180);
+      });
+      marker.on("mouseout", () => {
+        if (hoverDebounceTimer) {
+          clearTimeout(hoverDebounceTimer);
+          hoverDebounceTimer = null;
+        }
+        if (hoverNodeId === node.id) hideHoverPreview();
       });
       marker.on("click", (ev) => {
         L.DomEvent.stopPropagation(ev);
-        if (previewNodeId === node.id && previewPinned) {
-          openCounting(node.id);
-        } else {
-          openPreviewCard(node.id, true);
-        }
+        if (pickMode.active) return;
+        hideHoverPreview();
+        openCounting(node.id);
       });
-      marker.on("dblclick", () => openCounting(node.id));
+      marker.on("dblclick", () => {
+        if (pickMode.active) return;
+        hideHoverPreview();
+        openCounting(node.id);
+      });
 
       marker.addTo(map);
       marker._iconKey = iconKey;
@@ -380,13 +451,11 @@ function upsertMarkers() {
 
     existing.setLatLng([node.lat, node.lng]);
     if (existing._iconKey !== iconKey) {
-      existing.setIcon(markerIcon(node, isSel, isOut));
+      existing.setIcon(markerIcon(node, isOut));
       existing._iconKey = iconKey;
     }
   });
 }
-
-/* ---- Map Filter Bar & Dashboard Drawer (VIEW 1) ----------------- */
 
 if (el.mapFilterBar) {
   el.mapFilterBar.addEventListener("click", (event) => {
@@ -431,18 +500,24 @@ function renderMenu() {
     seg.style.flexGrow = classMap[k] || 0.001;
   });
 
-  STATUS_ORDER.forEach((status) => {
-    const count = list.filter((node) => rawStatus(node) === status).length;
-    const seg = el.split[status];
-    if (!seg) return;
-    seg.dataset.count = count;
-    seg.style.flexGrow = count || 0.001;
-    seg.title = status + ": " + count + " simpang";
-  });
+  if (!initialLoaded && !list.length) {
+    el.menuList.innerHTML = '<li class="menu-empty">Memuat data simpang...</li>';
+    return;
+  }
+  if (backendError && !list.length) {
+    el.menuList.innerHTML =
+      '<li class="menu-empty"><div>Koneksi backend terputus.</div>' +
+      '<button type="button" class="menu-retry-btn" data-action="retry">Coba Lagi</button></li>';
+    return;
+  }
+  if (!list.length) {
+    el.menuList.innerHTML = '<li class="menu-empty">Belum ada simpang terdaftar.</li>';
+    return;
+  }
 
   const visible = list.filter(matchesMapFilter);
   if (!visible.length) {
-    el.menuList.innerHTML = '<li class="menu-empty">Tidak ada simpang pada filter ini.</li>';
+    el.menuList.innerHTML = '<li class="menu-empty">Tidak ada simpang sesuai filter.</li>';
     return;
   }
 
@@ -458,10 +533,9 @@ function renderMenu() {
     const pm = vol ? (m / denom) * 100 : 33.4;
     const pc = vol ? (c / denom) * 100 : 33.3;
     const pt = vol ? (t / denom) * 100 : 33.3;
-    const selCls = node.id === previewNodeId ? " is-selected" : "";
 
     return (
-      '<li><button type="button" class="menu-item' + selCls + '" data-id="' + node.id +
+      '<li><button type="button" class="menu-item" data-id="' + node.id +
       '" data-status="' + st + '">' +
         '<div class="menu-card-top">' +
           '<span class="menu-title-group">' +
@@ -493,11 +567,14 @@ function renderMenu() {
 }
 
 el.menuList.addEventListener("click", (event) => {
+  const retryBtn = event.target.closest('[data-action="retry"]');
+  if (retryBtn) {
+    retryConnection();
+    return;
+  }
   const item = event.target.closest(".menu-item");
   if (item) openCounting(item.dataset.id);
 });
-
-/* ---- View switching --------------------------------------------- */
 
 function showView(which) {
   const toCounting = which === "count";
@@ -514,10 +591,9 @@ function showView(which) {
     return;
   }
 
+  hideHoverPreview();
   attachStream(selectedId);
 }
-
-/* ---- Backend bridge (focus + MJPEG) ----------------------------- */
 
 function getApiKey() {
   try {
@@ -592,8 +668,6 @@ async function sendControl(action) {
 
 el.resetCounterBtn.addEventListener("click", () => sendControl("reset"));
 el.toggleRecordBtn.addEventListener("click", () => sendControl("record"));
-
-/* ---- Zone drawing (VIEW 2) --------------------------------------- */
 
 const ZONE_COLORS = { line: "#38BDF8", fill: "rgba(56, 189, 248, 0.18)" };
 
@@ -777,8 +851,6 @@ el.backBtn.addEventListener("click", () => {
   showView("map");
 });
 
-/* ---- Export CSV laporan harian simpang aktif --------------------- */
-
 el.exportCsvBtn.addEventListener("click", async () => {
   if (!selectedId || !nodes.has(selectedId)) {
     el.controlStatus.textContent = "Pilih simpang terlebih dahulu.";
@@ -798,7 +870,18 @@ el.exportCsvBtn.addEventListener("click", async () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "laporan_lalin_" + selectedId + "_" + targetDate + ".csv";
+    const cd = res.headers.get("Content-Disposition") || "";
+    const match = /filename="?([^"]+)"?/i.exec(cd);
+    if (match && match[1]) {
+      a.download = match[1];
+    } else {
+      const node = nodes.get(selectedId);
+      const rawName = (node && node.nama) ? node.nama : selectedId;
+      const safeName = String(rawName).trim().replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || selectedId;
+      const dParts = String(targetDate).split("-");
+      const ddmmyyyy = dParts.length === 3 ? (dParts[2] + "-" + dParts[1] + "-" + dParts[0]) : targetDate;
+      a.download = "laporan_counting_" + safeName + "_" + ddmmyyyy + ".csv";
+    }
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -814,6 +897,14 @@ el.exportCsvBtn.addEventListener("click", async () => {
 
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
+  if (pickMode.active) {
+    finishPickMode(false);
+    return;
+  }
+  if (el.crudModal && !el.crudModal.hidden) {
+    closeCrudModal(false);
+    return;
+  }
   if (!el.calPopover.hidden) {
     closeCalendar();
     return;
@@ -823,10 +914,10 @@ document.addEventListener("keydown", (event) => {
     showView("map");
     return;
   }
-  if (previewNodeId) closePreviewCard();
+  if (hoverNodeId) hideHoverPreview();
 });
 
-/* ---- Analytics & Historical Date View (VIEW 2) ------------------ */
+window.addEventListener("blur", () => hideHoverPreview());
 
 const MONTH_NAMES_ID = [
   "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -1002,9 +1093,6 @@ function renderAnalytics(node) {
   renderStreamHealth();
 
   el.sumTotal.textContent = fmtNum(total(node));
-  el.sumMotor.textContent = fmtNum(node.motor);
-  el.sumMobil.textContent = fmtNum(node.mobil);
-  el.sumTruk.textContent = fmtNum(node.truk);
 
   el.countMotor.textContent = fmtNum(node.motor);
   el.countMobil.textContent = fmtNum(node.mobil);
@@ -1012,13 +1100,13 @@ function renderAnalytics(node) {
 
   el.avgHour.textContent = fmtNum(averagePerHour(node));
   el.avgBasis.textContent = node.avgBasisLabel ||
-    (selectedDate ? "rata-rata 24 jam" : "dari 0.2 jam aktif");
+    (selectedDate ? "rata-rata 24 jam" : "menunggu data sesi...");
   el.peakHour.textContent = selectedDate
     ? "-"
     : (node.startTime ? node.peakOccupancy : 0);
 
   el.chartSub.textContent = selectedDate
-    ? "24 jam \u2014 " + formatShortDateId(selectedDate) + " (WIB)"
+    ? "24 jam - " + formatShortDateId(selectedDate) + " (WIB)"
     : "24 jam (00:00 - 23:00 WIB)";
 
   renderChart(node);
@@ -1093,14 +1181,14 @@ function chartBarHtml(p) {
     '<span class="tip-row"><i class="dot-' + m.key + '"></i>' + m.label +
     '<b data-v="' + m.key + '">0</b></span>').join("");
   return (
-    '<div class="chart-bar" data-hour="' + p.hour + '" tabindex="0" role="img">' +
+    '<button type="button" class="chart-bar" data-hour="' + p.hour + '">' +
     '<div class="chart-stack">' + segs + "</div>" +
     '<div class="chart-tip" role="tooltip">' +
     '<div class="tip-head"><span class="tip-name"></span>' +
     '<span class="tip-total"></span></div>' +
     '<div class="tip-breakdown">' + rows + "</div>" +
     "</div>" +
-    "</div>"
+    "</button>"
   );
 }
 
@@ -1255,15 +1343,6 @@ el.chart.addEventListener("click", (event) => {
   if (bar && bar.dataset.hour) selectChartHour(bar.dataset.hour);
 });
 
-el.chart.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && event.key !== " ") return;
-  const bar = event.target.closest(".chart-bar");
-  if (bar && bar.dataset.hour) {
-    event.preventDefault();
-    selectChartHour(bar.dataset.hour);
-  }
-});
-
 el.slotHourSelect.addEventListener("change", () => {
   selectChartHour(el.slotHourSelect.value);
 });
@@ -1275,9 +1354,7 @@ function renderChart(node) {
 
   if (key !== chartKey) {
     chartKey = key;
-    el.chart.innerHTML = points.length
-      ? points.map(chartBarHtml).join("")
-      : '<span class="chart-empty">Belum ada data per jam.</span>';
+    el.chart.innerHTML = points.map(chartBarHtml).join("");
     el.chartAxis.innerHTML = points.map((p, i) => {
       const showTick = (i % 3 === 0) || i === 23;
       return "<span>" + (showTick ? p.hour : "") + "</span>";
@@ -1307,19 +1384,44 @@ function renderGauge(node) {
   el.occNote.textContent = NOTES[node.status] || "";
 }
 
-/* ---- Dynamic node registry -------------------------------------- */
+function pruneRemovedNodes(validIds) {
+  const removed = [];
+  nodes.forEach((_v, id) => {
+    if (!validIds.has(id)) removed.push(id);
+  });
+  removed.forEach((id) => {
+    nodes.delete(id);
+    const m = markers.get(id);
+    if (m) {
+      if (map) m.removeFrom(map);
+      markers.delete(id);
+    }
+    if (hoverNodeId === id) hideHoverPreview();
+    if (selectedId === id && el.viewCount.classList.contains("is-visible")) {
+      showView("map");
+    }
+  });
+}
 
 async function loadRegistry() {
   const res = await fetch(API_BASE + "/nodes", { cache: "no-store" });
   if (!res.ok) throw new Error("HTTP " + res.status);
   const payload = await res.json();
+  const validIds = new Set();
   (payload.nodes || []).forEach((incoming) => {
+    validIds.add(incoming.id);
     const prev = nodes.get(incoming.id);
     nodes.set(incoming.id, {
       id: incoming.id,
       nama: incoming.nama || (prev && prev.nama) || incoming.id,
       lat: incoming.lat != null ? incoming.lat : (prev && prev.lat),
       lng: incoming.lng != null ? incoming.lng : (prev && prev.lng),
+      source: incoming.source != null ? incoming.source : (prev && prev.source) || "",
+      truckMinArea: incoming.truck_min_area != null ? incoming.truck_min_area : (prev && prev.truckMinArea),
+      scaleFar: incoming.scale_far != null ? incoming.scale_far : (prev && prev.scaleFar),
+      scaleNear: incoming.scale_near != null ? incoming.scale_near : (prev && prev.scaleNear),
+      truckMinHeightRatio: incoming.truck_min_height_ratio != null ? incoming.truck_min_height_ratio : (prev && prev.truckMinHeightRatio),
+      allowedDirections: incoming.allowed_directions !== undefined ? incoming.allowed_directions : (prev && prev.allowedDirections),
       zones: incoming.zones || (prev && prev.zones) || [],
       motor: (prev && prev.motor) || 0,
       mobil: (prev && prev.mobil) || 0,
@@ -1338,6 +1440,7 @@ async function loadRegistry() {
       avgBasisLabel: (prev && prev.avgBasisLabel) || "",
     });
   });
+  pruneRemovedNodes(validIds);
 }
 
 function mapNodePayload(id, incoming, prev) {
@@ -1346,6 +1449,12 @@ function mapNodePayload(id, incoming, prev) {
     nama: incoming.nama || (prev && prev.nama) || id,
     lat: incoming.lat != null ? incoming.lat : (prev && prev.lat),
     lng: incoming.lng != null ? incoming.lng : (prev && prev.lng),
+    source: prev ? prev.source : "",
+    truckMinArea: prev ? prev.truckMinArea : null,
+    scaleFar: prev ? prev.scaleFar : null,
+    scaleNear: prev ? prev.scaleNear : null,
+    truckMinHeightRatio: prev ? prev.truckMinHeightRatio : null,
+    allowedDirections: prev ? prev.allowedDirections : null,
     zones: incoming.zones || (prev && prev.zones) || [],
     motor: incoming.motor || 0,
     mobil: incoming.mobil || 0,
@@ -1375,16 +1484,18 @@ function mapNodePayload(id, incoming, prev) {
   };
 }
 
-/* ---- Live polling ----------------------------------------------- */
-
 function applyNodes(apiNodes) {
+  const validIds = new Set(Object.keys(apiNodes));
+  pruneRemovedNodes(validIds);
   Object.entries(apiNodes).forEach(([id, incoming]) => {
     nodes.set(id, mapNodePayload(id, incoming, nodes.get(id)));
   });
 
   upsertMarkers();
   renderMenu();
-  renderPreviewCard();
+  if (hoverNodeId && nodes.has(hoverNodeId)) {
+    updateHoverPreviewMeta(nodes.get(hoverNodeId));
+  }
   if (selectedId && !selectedDate && nodes.has(selectedId)) {
     renderAnalytics(nodes.get(selectedId));
   }
@@ -1397,14 +1508,31 @@ async function poll() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     const payload = await res.json();
     if (payload.date) todayWibDate = payload.date;
+    backendError = null;
+    initialLoaded = true;
+    renderConnectionState();
     applyNodes(payload.nodes || {});
     if (Date.now() - lastDatesFetchAt > 30000) loadHistoryDates();
   } catch (err) {
     /* Backend unreachable: keep whatever is on screen. */
+    backendError = (err && err.message) ? err.message : "Koneksi terputus";
+    initialLoaded = true;
+    renderConnectionState();
+    renderMenu();
+    renderStreamHealth();
   }
 }
 
-/* ---- Clock (format Indonesia) ----------------------------------- */
+function retryConnection() {
+  backendError = null;
+  renderConnectionState();
+  loadRegistry().catch(() => { });
+  poll();
+}
+
+if (el.connRetryBtn) {
+  el.connRetryBtn.addEventListener("click", retryConnection);
+}
 
 function tickClock() {
   const now = new Date();
@@ -1419,7 +1547,331 @@ function tickClock() {
   });
 }
 
-/* ---- Boot ------------------------------------------------------- */
+function setCrudStatus(text, isError) {
+  if (!el.crudStatus) return;
+  el.crudStatus.textContent = text || "";
+  el.crudStatus.classList.toggle("is-error", Boolean(isError));
+}
+
+function resetCrudForm(editNode) {
+  crudEditingId = editNode ? editNode.id : null;
+  if (editNode) {
+    el.crudFormTitle.textContent = "Edit Simpang: " + (editNode.nama || editNode.id);
+    el.crudModePill.textContent = "EDIT";
+    el.crudNama.value = editNode.nama || "";
+    el.crudId.value = editNode.id || "";
+    el.crudId.disabled = true;
+    el.crudSource.value = editNode.source || "";
+    el.crudSource.required = false;
+    el.crudSourceHint.hidden = false;
+    el.crudLat.value = editNode.lat != null ? Number(editNode.lat).toFixed(6) : "";
+    el.crudLng.value = editNode.lng != null ? Number(editNode.lng).toFixed(6) : "";
+    el.crudTruckArea.value = editNode.truckMinArea != null ? editNode.truckMinArea : "";
+    el.crudHeightRatio.value = editNode.truckMinHeightRatio != null ? editNode.truckMinHeightRatio : "";
+    el.crudScaleFar.value = editNode.scaleFar != null ? editNode.scaleFar : "";
+    el.crudScaleNear.value = editNode.scaleNear != null ? editNode.scaleNear : "";
+    el.crudDirections.value = Array.isArray(editNode.allowedDirections) ? editNode.allowedDirections.join(", ") : "";
+    el.crudSubmitBtn.textContent = "Simpan Perubahan";
+  } else {
+    el.crudFormTitle.textContent = "Tambah Simpang Baru";
+    el.crudModePill.textContent = "BARU";
+    el.crudNama.value = "";
+    el.crudId.value = "";
+    el.crudId.disabled = false;
+    el.crudSource.value = "";
+    el.crudSource.required = true;
+    el.crudSourceHint.hidden = true;
+    el.crudLat.value = "";
+    el.crudLng.value = "";
+    el.crudTruckArea.value = "";
+    el.crudHeightRatio.value = "";
+    el.crudScaleFar.value = "";
+    el.crudScaleNear.value = "";
+    el.crudDirections.value = "";
+    el.crudSubmitBtn.textContent = "Tambah Simpang";
+  }
+  setCrudStatus("", false);
+  renderCrudList();
+}
+
+function renderCrudList() {
+  if (!el.crudNodeList) return;
+  const list = [...nodes.values()];
+  if (!list.length) {
+    el.crudNodeList.innerHTML = '<li class="menu-empty">Belum ada simpang terdaftar.</li>';
+    return;
+  }
+  el.crudNodeList.innerHTML = list.map((node) => {
+    const editingCls = node.id === crudEditingId ? " is-editing" : "";
+    const coords = (node.lat != null && node.lng != null)
+      ? Number(node.lat).toFixed(5) + ", " + Number(node.lng).toFixed(5)
+      : "-";
+    return (
+      '<li class="crud-node-row' + editingCls + '" data-id="' + escapeHtml(node.id) + '">' +
+        '<div class="crud-row-head">' +
+          "<strong>" + escapeHtml(node.nama) + "</strong>" +
+          "<code>" + escapeHtml(node.id) + "</code>" +
+        "</div>" +
+        '<span class="crud-row-coords">' + coords + "</span>" +
+        '<div class="crud-row-actions">' +
+          '<button type="button" class="crud-row-btn" data-action="edit">Edit</button>' +
+          '<button type="button" class="crud-row-btn is-danger" data-action="delete">Hapus</button>' +
+        "</div>" +
+      "</li>"
+    );
+  }).join("");
+}
+
+function crudFocusableElements() {
+  if (!el.crudModal) return [];
+  const sel = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+  return [...el.crudModal.querySelectorAll(sel)].filter((node) => {
+    return node.offsetParent !== null && !node.closest("[hidden]");
+  });
+}
+
+async function openCrudModal(editId) {
+  if (!el.crudModal) return;
+  hideHoverPreview();
+  crudTriggerEl = document.activeElement;
+  try {
+    await loadRegistry();
+  } catch (err) {
+    /* keep existing cached nodes */
+  }
+  const target = editId && nodes.has(editId) ? nodes.get(editId) : null;
+  resetCrudForm(target);
+  el.crudModal.hidden = false;
+  const focusTarget = el.crudNama || crudFocusableElements()[0];
+  if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
+}
+
+function closeCrudModal(restoreFocus = true) {
+  if (!el.crudModal) return;
+  el.crudModal.hidden = true;
+  if (restoreFocus && crudTriggerEl && typeof crudTriggerEl.focus === "function") {
+    crudTriggerEl.focus();
+  }
+  if (restoreFocus) crudTriggerEl = null;
+}
+
+function updatePickCoords(lat, lng) {
+  pickMode.lat = Number(lat);
+  pickMode.lng = Number(lng);
+  el.pickCoordReadout.textContent =
+    pickMode.lat.toFixed(6) + ", " + pickMode.lng.toFixed(6);
+  el.pickConfirmBtn.disabled = false;
+  if (!pickMode.marker && map) {
+    const icon = L.divIcon({
+      className: "pick-preview-marker",
+      html: '<div class="pick-preview-pin"></div>',
+      iconSize: [20, 20],
+      iconAnchor: [10, 10],
+    });
+    pickMode.marker = L.marker([pickMode.lat, pickMode.lng], {
+      icon: icon,
+      draggable: true,
+    }).addTo(map);
+    pickMode.marker.on("dragend", () => {
+      const pos = pickMode.marker.getLatLng();
+      updatePickCoords(pos.lat, pos.lng);
+    });
+  } else if (pickMode.marker) {
+    pickMode.marker.setLatLng([pickMode.lat, pickMode.lng]);
+  }
+}
+
+function onPickMapClick(ev) {
+  if (!pickMode.active) return;
+  updatePickCoords(ev.latlng.lat, ev.latlng.lng);
+}
+
+function startPickMode() {
+  if (!map) return;
+  hideHoverPreview();
+  pickMode.active = true;
+  pickMode.prevLat = el.crudLat.value;
+  pickMode.prevLng = el.crudLng.value;
+  pickMode.lat = null;
+  pickMode.lng = null;
+
+  closeCrudModal(false);
+  const mapEl = byId("map");
+  if (mapEl) mapEl.classList.add("is-picking-location");
+  el.mapPickBanner.hidden = false;
+  el.pickCoordReadout.textContent = "Belum dipilih";
+  el.pickConfirmBtn.disabled = true;
+
+  const initLat = Number(pickMode.prevLat);
+  const initLng = Number(pickMode.prevLng);
+  if (Number.isFinite(initLat) && Number.isFinite(initLng) && pickMode.prevLat !== "" && pickMode.prevLng !== "") {
+    updatePickCoords(initLat, initLng);
+    map.panTo([initLat, initLng]);
+  }
+  map.on("click", onPickMapClick);
+}
+
+function finishPickMode(applyCoords) {
+  if (!pickMode.active) return;
+  pickMode.active = false;
+  const mapEl = byId("map");
+  if (mapEl) mapEl.classList.remove("is-picking-location");
+  el.mapPickBanner.hidden = true;
+  if (map) map.off("click", onPickMapClick);
+  if (pickMode.marker) {
+    if (map) pickMode.marker.removeFrom(map);
+    pickMode.marker = null;
+  }
+  if (applyCoords && pickMode.lat != null && pickMode.lng != null) {
+    el.crudLat.value = pickMode.lat.toFixed(6);
+    el.crudLng.value = pickMode.lng.toFixed(6);
+  } else {
+    el.crudLat.value = pickMode.prevLat;
+    el.crudLng.value = pickMode.prevLng;
+  }
+  el.crudModal.hidden = false;
+  if (el.crudLat) el.crudLat.focus();
+}
+
+if (el.manageNodesBtn) el.manageNodesBtn.addEventListener("click", () => openCrudModal(null));
+if (el.addNodeQuickBtn) el.addNodeQuickBtn.addEventListener("click", () => openCrudModal(null));
+if (el.crudCloseBtn) el.crudCloseBtn.addEventListener("click", closeCrudModal);
+if (el.crudCancelBtn) el.crudCancelBtn.addEventListener("click", closeCrudModal);
+if (el.crudNewBtn) el.crudNewBtn.addEventListener("click", () => resetCrudForm(null));
+if (el.crudPickMapBtn) el.crudPickMapBtn.addEventListener("click", startPickMode);
+if (el.pickConfirmBtn) el.pickConfirmBtn.addEventListener("click", () => finishPickMode(true));
+if (el.pickCancelBtn) el.pickCancelBtn.addEventListener("click", () => finishPickMode(false));
+
+if (el.crudModal) {
+  el.crudModal.addEventListener("click", (event) => {
+    if (event.target === el.crudModal) closeCrudModal();
+  });
+  el.crudModal.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab" || el.crudModal.hidden) return;
+    const focusables = crudFocusableElements();
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+if (el.crudNodeList) {
+  el.crudNodeList.addEventListener("click", async (event) => {
+    const btn = event.target.closest("button[data-action]");
+    const row = event.target.closest(".crud-node-row");
+    if (!btn || !row) return;
+    const nodeId = row.dataset.id;
+    const action = btn.dataset.action;
+    if (action === "edit") {
+      resetCrudForm(nodes.get(nodeId));
+      return;
+    }
+    if (action === "delete") {
+      const target = nodes.get(nodeId);
+      const label = (target && target.nama) || nodeId;
+      if (!window.confirm('Hapus simpang "' + label + '" (' + nodeId + ')?')) return;
+      setCrudStatus("Menghapus simpang...", false);
+      try {
+        const res = await postControlFetch(
+          API_BASE + "/nodes/" + encodeURIComponent(nodeId),
+          { method: "DELETE" },
+          true
+        );
+        if (res.status === 401) throw new Error("API Key diperlukan / tidak valid (401)");
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody.detail || ("HTTP " + res.status));
+        }
+        await loadRegistry();
+        await poll();
+        if (crudEditingId === nodeId) resetCrudForm(null);
+        else renderCrudList();
+        setCrudStatus('Simpang "' + label + '" dihapus.', false);
+      } catch (err) {
+        setCrudStatus("Gagal menghapus: " + err.message, true);
+      }
+    }
+  });
+}
+
+if (el.crudForm) {
+  el.crudForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const payload = {
+      nama: el.crudNama.value.trim(),
+      lat: Number(el.crudLat.value),
+      lng: Number(el.crudLng.value),
+    };
+    if (!crudEditingId && el.crudId.value.trim()) {
+      payload.id = el.crudId.value.trim();
+    }
+    const srcVal = el.crudSource.value.trim();
+    if (!crudEditingId || (srcVal && !srcVal.includes("***:***@"))) {
+      payload.source = srcVal;
+    }
+    if (el.crudTruckArea.value.trim() !== "") {
+      payload.truck_min_area = Number(el.crudTruckArea.value);
+    }
+    if (el.crudScaleFar.value.trim() !== "") {
+      payload.scale_far = Number(el.crudScaleFar.value);
+    }
+    if (el.crudScaleNear.value.trim() !== "") {
+      payload.scale_near = Number(el.crudScaleNear.value);
+    }
+    if (el.crudHeightRatio.value.trim() !== "") {
+      payload.truck_min_height_ratio = Number(el.crudHeightRatio.value);
+    }
+    const dirRaw = el.crudDirections.value.trim();
+    if (dirRaw) {
+      payload.allowed_directions = dirRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (crudEditingId) {
+      payload.allowed_directions = [];
+    }
+
+    el.crudSubmitBtn.disabled = true;
+    setCrudStatus("Menyimpan simpang...", false);
+    try {
+      const isEdit = Boolean(crudEditingId);
+      const url = isEdit
+        ? API_BASE + "/nodes/" + encodeURIComponent(crudEditingId)
+        : API_BASE + "/nodes";
+      const res = await postControlFetch(
+        url,
+        {
+          method: isEdit ? "PUT" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      if (res.status === 401) throw new Error("API Key diperlukan / tidak valid (401)");
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || ("HTTP " + res.status));
+      await loadRegistry();
+      await poll();
+      const savedId = body.node && body.node.id;
+      resetCrudForm(savedId ? nodes.get(savedId) : null);
+      if (savedId && nodes.has(savedId) && map) {
+        const savedNode = nodes.get(savedId);
+        if (savedNode.lat != null && savedNode.lng != null) {
+          map.panTo([savedNode.lat, savedNode.lng]);
+        }
+      }
+      setCrudStatus(isEdit ? "Perubahan simpang disimpan." : "Simpang baru ditambahkan.", false);
+    } catch (err) {
+      setCrudStatus("Gagal menyimpan: " + err.message, true);
+    } finally {
+      el.crudSubmitBtn.disabled = false;
+    }
+  });
+}
 
 async function boot() {
   tickClock();
