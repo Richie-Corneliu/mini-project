@@ -16,9 +16,10 @@ from typing import Optional
 import cv2
 import yaml
 from dotenv import load_dotenv
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from src.stream.video_streamer import redact_url
 from src.utils.stats_store import (
@@ -98,9 +99,20 @@ COMMAND_QUEUE = {}
 _node_frame_sizes = {}
 _zone_update_hook = None
 _zone_store_path = None
+_shutdown_hook = None
+_LOCALHOST_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 _node_lifecycle_hooks = {"create": None, "update": None, "delete": None}
 app.state.zone_update_hook = None
 app.state.apply_node_zones = None
+app.state.shutdown_hook = None
+
+
+def register_shutdown_hook(hook) -> None:
+    """Register graceful-shutdown callback (e.g. stop.set) on the API server."""
+    global _shutdown_hook
+    with _lock:
+        _shutdown_hook = hook
+        app.state.shutdown_hook = hook
 
 
 def register_zone_update_hook(hook, nodes_path=None) -> None:
@@ -479,10 +491,27 @@ def _validate_date_param(date: Optional[str]) -> Optional[str]:
 # ENDPOINTS API
 # -------------------------------------------------------------------
 
-@app.get("/")
-def root():
+@app.get("/api/v1/status")
+def api_status():
     return {"message": "Smart ATCS API Server Running", "status": "active",
             "nodes": list(_registry())}
+
+
+@app.post("/api/v1/system/shutdown")
+def system_shutdown(request: Request):
+    """Trigger graceful shutdown of main.py; restricted strictly to localhost."""
+    client_host = request.client.host if request.client else ""
+    if client_host not in _LOCALHOST_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail="shutdown endpoint is restricted to localhost",
+        )
+    with _lock:
+        hook = _shutdown_hook or getattr(app.state, "shutdown_hook", None)
+    if hook is None:
+        raise HTTPException(status_code=503, detail="shutdown hook not registered")
+    hook()
+    return {"status": "shutting_down"}
 
 
 def _public_node_config(node: dict) -> dict:
@@ -896,3 +925,17 @@ def video_feed(node_id: str, preview: int = Query(default=0)):
         generate_video_stream(node_id, preview=is_preview),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )
+
+
+_WEB_DIR = Path(__file__).resolve().parents[2] / "web" / "command-center"
+if _WEB_DIR.is_dir():
+    app.mount(
+        "/",
+        StaticFiles(directory=str(_WEB_DIR), html=True),
+        name="command-center",
+    )
+else:
+    @app.get("/")
+    def root_fallback():
+        return {"message": "Smart ATCS API Server Running", "status": "active",
+                "nodes": list(_registry())}

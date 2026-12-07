@@ -19,7 +19,7 @@
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
         crossorigin="">
   <!-- ?v= busts the browser cache on each edit; bump it when css/js changes -->
-  <link rel="stylesheet" href="css/style.css?v=15">
+  <link rel="stylesheet" href="css/style.css?v=16">
 </head>
 <body>
 
@@ -436,29 +436,59 @@
           <details class="crud-advanced">
             <summary>Kalibrasi Perspektif &amp; Arah (Opsional)</summary>
             <div class="crud-row-2">
-              <label class="crud-field">
-                <span>Truck Min Area (px&sup2;)</span>
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-truck-area">Truck Min Area (px&sup2;)</label>
+                  <span class="field-help">
+                    <button type="button" class="field-help-btn" aria-label="Penjelasan Truck Min Area" aria-expanded="false" aria-describedby="help-truck-area">!</button>
+                    <span class="field-help-popover" id="help-truck-area" role="tooltip">Ukuran kotak deteksi minimum (piksel) agar kendaraan dianggap Truk atau Bus. Dinaikkan: mobil besar atau pikap tidak mudah salah terbaca sebagai truk. Diturunkan: truk berukuran sedang lebih mudah terdeteksi.</span>
+                  </span>
+                </div>
                 <input type="number" step="100" id="crud-truck-area" placeholder="14000">
-              </label>
-              <label class="crud-field">
-                <span>Min Height Ratio</span>
+              </div>
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-height-ratio">Min Height Ratio</label>
+                  <span class="field-help">
+                    <button type="button" class="field-help-btn" aria-label="Penjelasan Min Height Ratio" aria-expanded="false" aria-describedby="help-height-ratio">!</button>
+                    <span class="field-help-popover" id="help-height-ratio" role="tooltip">Batas tinggi minimal kendaraan dibanding tinggi layar kamera. Berguna menahan pantulan lampu di aspal basah saat hujan atau mobil yang melebar ke samping agar tidak salah dianggap truk/bus.</span>
+                  </span>
+                </div>
                 <input type="number" step="0.005" min="0" max="1" id="crud-height-ratio" placeholder="0.06">
-              </label>
+              </div>
             </div>
             <div class="crud-row-2">
-              <label class="crud-field">
-                <span>Scale Far</span>
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-scale-far">Scale Far</label>
+                  <span class="field-help">
+                    <button type="button" class="field-help-btn" aria-label="Penjelasan Scale Far" aria-expanded="false" aria-describedby="help-scale-far">!</button>
+                    <span class="field-help-popover" id="help-scale-far" role="tooltip">Faktor pengecil ambang ukuran untuk kendaraan di area jauh (bagian atas kamera). Angka lebih kecil membantu truk di kejauhan tetap dikenali sebagai truk meski tampak kecil di layar.</span>
+                  </span>
+                </div>
                 <input type="number" step="0.01" min="0.05" id="crud-scale-far" placeholder="0.45">
-              </label>
-              <label class="crud-field">
-                <span>Scale Near</span>
+              </div>
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-scale-near">Scale Near</label>
+                  <span class="field-help">
+                    <button type="button" class="field-help-btn" aria-label="Penjelasan Scale Near" aria-expanded="false" aria-describedby="help-scale-near">!</button>
+                    <span class="field-help-popover" id="help-scale-near" role="tooltip">Faktor pembesar ambang ukuran saat kendaraan mendekat ke bagian bawah kamera. Angka lebih besar mencegah mobil pribadi atau pikap yang tampak besar di dekat kamera salah dihitung sebagai truk/bus.</span>
+                  </span>
+                </div>
                 <input type="number" step="0.01" min="0.1" id="crud-scale-near" placeholder="1.85">
-              </label>
+              </div>
             </div>
-            <label class="crud-field">
-              <span>Allowed Directions (koma, cth: up, down)</span>
+            <div class="crud-field">
+              <div class="crud-field-label">
+                <label for="crud-directions">Allowed Directions (koma, cth: up, down)</label>
+                <span class="field-help">
+                  <button type="button" class="field-help-btn" aria-label="Penjelasan Allowed Directions" aria-expanded="false" aria-describedby="help-directions">!</button>
+                  <span class="field-help-popover" id="help-directions" role="tooltip">Filter arah laju kendaraan yang dihitung kamera (cth: up, down, left, right, dipisahkan koma). Diisi: hanya kendaraan sesuai arah tersebut yang dihitung untuk menyaring arus lawan arah. Dikosongkan: kendaraan dari semua arah tetap dihitung.</span>
+                </span>
+              </div>
               <input type="text" id="crud-directions" placeholder="kosong = semua arah">
-            </label>
+            </div>
           </details>
           <p class="crud-status" id="crud-status" aria-live="polite"></p>
           <div class="crud-form-actions">
@@ -473,6 +503,6 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
           crossorigin="" defer></script>
-  <script src="js/app.js?v=15" defer></script>
+  <script src="js/app.js?v=17" defer></script>
 </body>
 </html>

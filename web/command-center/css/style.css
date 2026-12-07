@@ -1940,6 +1940,15 @@ button:disabled, input:disabled, select:disabled {
     min-height: 44px;
   }
 
+  .field-help-btn {
+    width: 22px;
+    height: 22px;
+    font-size: 0.75rem;
+  }
+  .field-help-btn::after {
+    inset: -11px;
+  }
+
   .dashboard-menu {
     top: auto;
     left: 12px;
@@ -2426,7 +2435,8 @@ button:disabled, input:disabled, select:disabled {
   flex-direction: column;
   gap: 4px;
 }
-.crud-field span {
+.crud-field > span,
+.crud-field-label > label {
   font-size: 0.74rem;
   font-weight: 600;
   color: var(--ink-secondary);
@@ -2483,6 +2493,85 @@ button:disabled, input:disabled, select:disabled {
   cursor: pointer;
 }
 .crud-advanced[open] summary { margin-bottom: 8px; color: var(--ink); }
+
+.crud-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field-help {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.field-help-btn {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid rgba(234, 179, 8, 0.55);
+  background: #0f172a;
+  color: #eab308;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.field-help-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+.field-help-btn:hover,
+.field-help-btn:focus-visible,
+.field-help.is-open .field-help-btn {
+  background: #1e293b;
+  border-color: #eab308;
+  color: #fde047;
+}
+
+.field-help-popover {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 980;
+  width: max-content;
+  max-width: min(290px, calc(100vw - 32px));
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: #0f172a;
+  border: 1px solid #334155;
+  color: #e2e8f0;
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 400;
+  line-height: 1.48;
+  text-align: left;
+  box-shadow: var(--shadow-popover);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.14s ease, visibility 0.14s ease;
+}
+
+.field-help:not(.is-dismissed) .field-help-btn:hover + .field-help-popover,
+.field-help:not(.is-dismissed) .field-help-btn:focus-visible + .field-help-popover,
+.field-help.is-open .field-help-popover {
+  opacity: 1;
+  visibility: visible;
+}
+
+.field-help.is-open .field-help-popover {
+  pointer-events: auto;
+}
 
 .crud-status {
   min-height: 18px;

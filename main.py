@@ -35,9 +35,10 @@ import yaml
 from src.api.server import (_expand_source, app, clear_commands,
                              is_node_render_active, mark_node_reconnecting,
                              pop_command, register_node_lifecycle_hooks,
-                             register_stats_store, register_zone_update_hook,
-                             seed_node_data, set_latest_frame,
-                             set_node_frame_size, update_node_data)
+                             register_shutdown_hook, register_stats_store,
+                             register_zone_update_hook, seed_node_data,
+                             set_latest_frame, set_node_frame_size,
+                             update_node_data)
 from src.core.detector import Detector, centroids
 from src.core.zone_counter import ZoneCounter
 from src.stream.video_streamer import VideoStreamer, redact_url
@@ -1205,6 +1206,9 @@ def run(cfg, show=True, config_path=None, duration=None, debug=False,
 
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    register_shutdown_hook(stop.set)
     gpu_lock = threading.Lock()
     reloader = ConfigHotReloader(
         settings_path=config_path or "config/settings.yaml",
@@ -1274,6 +1278,7 @@ def run(cfg, show=True, config_path=None, duration=None, debug=False,
         _display_worker(node_id, streamer, bus, renderer, stop, prof, sink,
                         focused=lambda _nid: True, deadline=deadline)
     finally:
+        register_shutdown_hook(None)
         register_zone_update_hook(None)
         register_stats_store(None)
         with _ACTIVE_RELOADER_LOCK:
@@ -1323,6 +1328,9 @@ def run_multi(cfg, nodes, duration=None, debug=False,
     register_zone_update_hook(apply_node_zones, nodes_path=nodes_path)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    register_shutdown_hook(stop.set)
     t_run = time.monotonic()
     stats = StatsStore.from_config(cfg.get("persistence"))
     stats.load()
@@ -1495,10 +1503,11 @@ def run_multi(cfg, nodes, duration=None, debug=False,
                 snap = list(workers.values())
             if snap and all(not w["ai"].is_alive() and not w["disp"].is_alive() for w in snap):
                 break
-            time.sleep(0.5)
+            stop.wait(0.5)
     except KeyboardInterrupt:
         stop.set()
     stop.set()
+    register_shutdown_hook(None)
     register_node_lifecycle_hooks(None, None, None)
     with workers_lock:
         snap = list(workers.values())

@@ -49,7 +49,7 @@ function pickTileProvider() {
 const API_BASE = (
   new URLSearchParams(location.search).get("api") ||
   window.ATCS_API_BASE ||
-  "http://localhost:8000"
+  ((location.protocol === "http:" || location.protocol === "https:") ? location.origin : "http://localhost:8000")
 ).replace(/\/$/, "") + "/api/v1";
 const POLL_MS = 1500;
 
@@ -814,6 +814,10 @@ zoneCanvas().addEventListener("click", (event) => {
 
 window.addEventListener("resize", () => {
   if (zoneDraw.active) { fitZoneCanvas(); scheduleZonePreview(); }
+  if (el.crudModal && !el.crudModal.hidden) {
+    const openHelp = el.crudModal.querySelector(".field-help.is-open");
+    if (openHelp) positionHelpPopover(openHelp);
+  }
 });
 
 function attachStream(nodeId) {
@@ -902,6 +906,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (el.crudModal && !el.crudModal.hidden) {
+    if (dismissActiveFieldHelp()) return;
     closeCrudModal(false);
     return;
   }
@@ -1591,6 +1596,7 @@ function resetCrudForm(editNode) {
     el.crudSubmitBtn.textContent = "Tambah Simpang";
   }
   setCrudStatus("", false);
+  closeAllFieldHelp();
   renderCrudList();
 }
 
@@ -1622,6 +1628,73 @@ function renderCrudList() {
   }).join("");
 }
 
+function positionHelpPopover(wrap) {
+  if (!wrap) return;
+  const btn = wrap.querySelector(".field-help-btn");
+  const pop = wrap.querySelector(".field-help-popover");
+  if (!btn || !pop) return;
+
+  const dialog = el.crudModal ? el.crudModal.querySelector(".crud-dialog") : null;
+  const dRect = dialog ? dialog.getBoundingClientRect() : null;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+  const pad = 10;
+
+  const boundLeft = Math.max(pad, (dRect ? dRect.left : 0) + pad);
+  const boundRight = Math.min(vw - pad, (dRect ? dRect.right : vw) - pad);
+  const availW = Math.max(180, boundRight - boundLeft);
+  pop.style.maxWidth = Math.min(290, availW) + "px";
+
+  const btnRect = btn.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const popW = popRect.width || Math.min(290, availW);
+  const popH = popRect.height || 88;
+
+  let left = btnRect.left + btnRect.width / 2 - popW / 2;
+  left = Math.max(boundLeft, Math.min(boundRight - popW, left));
+
+  let top = btnRect.top - popH - 8;
+  if (top < pad) {
+    top = btnRect.bottom + 8;
+  }
+  top = Math.max(pad, Math.min(vh - popH - pad, top));
+
+  pop.style.left = Math.round(left) + "px";
+  pop.style.top = Math.round(top) + "px";
+}
+
+function closeAllFieldHelp(exceptWrap) {
+  if (!el.crudModal) return;
+  el.crudModal.querySelectorAll(".field-help.is-open").forEach((wrap) => {
+    if (exceptWrap && wrap === exceptWrap) return;
+    wrap.classList.remove("is-open");
+    const btn = wrap.querySelector(".field-help-btn");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  });
+}
+
+function hasOpenFieldHelp() {
+  return Boolean(el.crudModal && el.crudModal.querySelector(".field-help.is-open"));
+}
+
+function dismissActiveFieldHelp() {
+  if (!el.crudModal) return false;
+  let dismissed = false;
+  el.crudModal.querySelectorAll(".field-help").forEach((wrap) => {
+    const btn = wrap.querySelector(".field-help-btn");
+    const isOpen = wrap.classList.contains("is-open");
+    const isFocused = btn && document.activeElement === btn;
+    const isHovered = btn && btn.matches(":hover");
+    if (isOpen || ((isFocused || isHovered) && !wrap.classList.contains("is-dismissed"))) {
+      wrap.classList.remove("is-open");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+      if (isFocused || isHovered) wrap.classList.add("is-dismissed");
+      dismissed = true;
+    }
+  });
+  return dismissed;
+}
+
 function crudFocusableElements() {
   if (!el.crudModal) return [];
   const sel = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
@@ -1648,6 +1721,7 @@ async function openCrudModal(editId) {
 
 function closeCrudModal(restoreFocus = true) {
   if (!el.crudModal) return;
+  closeAllFieldHelp();
   el.crudModal.hidden = true;
   if (restoreFocus && crudTriggerEl && typeof crudTriggerEl.focus === "function") {
     crudTriggerEl.focus();
@@ -1744,6 +1818,10 @@ if (el.pickCancelBtn) el.pickCancelBtn.addEventListener("click", () => finishPic
 
 if (el.crudModal) {
   el.crudModal.addEventListener("click", (event) => {
+    if (hasOpenFieldHelp() && !event.target.closest(".field-help")) {
+      closeAllFieldHelp();
+      return;
+    }
     if (event.target === el.crudModal) closeCrudModal();
   });
   el.crudModal.addEventListener("keydown", (event) => {
@@ -1760,6 +1838,74 @@ if (el.crudModal) {
       first.focus();
     }
   });
+}
+
+if (el.crudForm) {
+  el.crudForm.addEventListener("click", (event) => {
+    const btn = event.target.closest(".field-help-btn");
+    if (!btn) return;
+    event.stopPropagation();
+    const wrap = btn.closest(".field-help");
+    if (!wrap) return;
+    const willOpen = !wrap.classList.contains("is-open");
+    closeAllFieldHelp(wrap);
+    wrap.classList.toggle("is-open", willOpen);
+    wrap.classList.toggle("is-dismissed", !willOpen);
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) positionHelpPopover(wrap);
+  });
+
+  el.crudForm.addEventListener("mouseover", (event) => {
+    const btn = event.target.closest(".field-help-btn");
+    if (!btn) return;
+    const wrap = btn.closest(".field-help");
+    if (wrap) positionHelpPopover(wrap);
+  });
+
+  el.crudForm.addEventListener("mouseout", (event) => {
+    const btn = event.target.closest(".field-help-btn");
+    if (!btn) return;
+    const wrap = btn.closest(".field-help");
+    if (wrap && !wrap.contains(event.relatedTarget)) {
+      wrap.classList.remove("is-dismissed");
+    }
+  });
+
+  el.crudForm.addEventListener("focusin", (event) => {
+    const btn = event.target.closest(".field-help-btn");
+    if (!btn) return;
+    const wrap = btn.closest(".field-help");
+    if (!wrap) return;
+    wrap.classList.remove("is-dismissed");
+    positionHelpPopover(wrap);
+  });
+
+  el.crudForm.addEventListener("focusout", (event) => {
+    const btn = event.target.closest(".field-help-btn");
+    if (!btn) return;
+    const wrap = btn.closest(".field-help");
+    if (wrap) wrap.classList.remove("is-dismissed");
+  });
+
+  el.crudForm.addEventListener("scroll", () => {
+    const openWrap = el.crudForm.querySelector(".field-help.is-open");
+    if (!openWrap) return;
+    const btn = openWrap.querySelector(".field-help-btn");
+    const formRect = el.crudForm.getBoundingClientRect();
+    const btnRect = btn ? btn.getBoundingClientRect() : null;
+    if (!btnRect || btnRect.bottom < formRect.top || btnRect.top > formRect.bottom) {
+      closeAllFieldHelp();
+    } else {
+      positionHelpPopover(openWrap);
+    }
+  }, { passive: true });
+
+  const crudAdvanced = el.crudForm.querySelector(".crud-advanced");
+  if (crudAdvanced) {
+    crudAdvanced.addEventListener("toggle", () => {
+      if (!crudAdvanced.open) closeAllFieldHelp();
+    });
+  }
 }
 
 if (el.crudNodeList) {
