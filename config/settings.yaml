@@ -23,6 +23,7 @@ detector:
   duplicate_iou: 0.65
   imgsz: 640
   half: auto          # auto = FP16 only when device is CUDA and CUDA is live
+  batch_window_ms: 4.0
   classes:
   - 2
   - 3

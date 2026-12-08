@@ -52,6 +52,31 @@ def perspective_scale_for_y(
     return float(1.0 + t * (scale_near - 1.0))
 
 
+def _polygons_cache_key(polygons: Optional[Sequence]):
+    if polygons is None:
+        return None
+    if isinstance(polygons, (sv.PolygonZone, dict)) or (
+        isinstance(polygons, np.ndarray) and polygons.ndim == 2
+    ):
+        items = [polygons]
+    else:
+        items = polygons
+    parts = []
+    for item in items:
+        pts = item.polygon if hasattr(item, "polygon") else (
+            (item.get("points") if item.get("points") is not None else item.get("polygon"))
+            if isinstance(item, dict) else item
+        )
+        if pts is None:
+            continue
+        if isinstance(pts, np.ndarray):
+            parts.append((id(pts), pts.shape, pts.tobytes()))
+        else:
+            arr = np.asarray(pts, dtype=float)
+            parts.append((arr.shape, arr.tobytes()))
+    return tuple(parts)
+
+
 def _extract_polygon_y_bounds(polygons: Optional[Sequence]) -> Tuple[Optional[float], Optional[float]]:
     """Return (min_y, max_y) across PolygonZone objects, zone dicts, or point sequences."""
     if polygons is None:
@@ -253,6 +278,7 @@ class Detector:
         self.scale_far = float(scale_far)
         self.scale_near = float(scale_near)
         self._batch_supported: bool = True
+        self._poly_bounds_cache: Optional[Tuple[object, Tuple[Optional[float], Optional[float]]]] = None
         if polygons is not None:
             self.configure_perspective_from_polygons(
                 polygons,
@@ -348,7 +374,16 @@ class Detector:
         base_truck_h = (float(frame_height) * h_ratio) if (frame_height and h_ratio > 0) else 0.0
         if base_truck <= 0 and base_car <= 0 and base_truck_h <= 0:
             return dets
-        poly_far, poly_near = _extract_polygon_y_bounds(polygons) if polygons is not None else (None, None)
+        if polygons is not None:
+            pkey = _polygons_cache_key(polygons)
+            cached = getattr(self, "_poly_bounds_cache", None)
+            if cached is not None and cached[0] == pkey:
+                poly_far, poly_near = cached[1]
+            else:
+                poly_far, poly_near = _extract_polygon_y_bounds(polygons)
+                self._poly_bounds_cache = (pkey, (poly_far, poly_near))
+        else:
+            poly_far, poly_near = (None, None)
         far = float(y_ref_far) if y_ref_far is not None else (
             poly_far if polygons is not None else self.y_ref_far
         )
@@ -364,18 +399,18 @@ class Detector:
         ps = self.perspective_scaling if perspective_scaling is None else bool(perspective_scaling)
         persp_active = bool(ps and far is not None and near is not None and (near - far) >= MIN_PERSPECTIVE_SPAN_PX)
         if persp_active:
-            scales = np.array([
-                self._compute_perspective_scale(
-                    float(y2),
-                    perspective_scaling=ps,
-                    y_ref_far=far,
-                    y_ref_mid=mid,
-                    y_ref_near=near,
-                    scale_far=scale_far,
-                    scale_near=scale_near,
-                )
-                for y2 in dets.xyxy[:, 3]
-            ], dtype=float)
+            sf = self.scale_far if scale_far is None else float(scale_far)
+            sn = self.scale_near if scale_near is None else float(scale_near)
+            mid_raw = 0.5 * (far + near) if mid is None else float(mid)
+            y_mid = float(np.clip(mid_raw, far + 1.0, near - 1.0))
+            y2 = dets.xyxy[:, 3].astype(float, copy=False)
+            t_far = np.clip((y2 - far) / (y_mid - far), 0.0, 1.0)
+            t_near = np.clip((y2 - y_mid) / (near - y_mid), 0.0, 1.0)
+            scales = np.where(
+                y2 <= y_mid,
+                sf + t_far * (1.0 - sf),
+                1.0 + t_near * (sn - 1.0),
+            )
         else:
             scales = np.ones(len(dets), dtype=float)
         eff_truck_areas = base_truck * scales
@@ -397,9 +432,16 @@ class Detector:
         b = r.boxes
         if b is None or len(b) == 0:
             return sv.Detections.empty()
-        confs = b.conf.cpu().numpy()
-        cls_ids = b.cls.int().cpu().numpy()
-        xyxy = b.xyxy.cpu().numpy()
+        data = getattr(b, "data", None)
+        if data is not None and hasattr(data, "ndim") and data.ndim == 2 and data.shape[1] >= 6:
+            arr = data.cpu().numpy() if hasattr(data, "cpu") else np.asarray(data)
+            xyxy = arr[:, :4].astype(np.float32, copy=False)
+            confs = arr[:, -2].astype(np.float32, copy=False)
+            cls_ids = arr[:, -1].astype(np.int64)
+        else:
+            confs = b.conf.cpu().numpy()
+            cls_ids = b.cls.int().cpu().numpy()
+            xyxy = b.xyxy.cpu().numpy()
         mask = confs >= self.conf
         if self.min_area > 0:
             areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])

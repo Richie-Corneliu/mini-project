@@ -356,6 +356,7 @@ class ZoneCounter:
         self._last_truck_cls = {}       # tid -> most recent COCO truck/bus class id (5 or 7)
         self._prev = {}        # tid -> last centroid, for jump-over-edge sweep
         self._vel = {}         # tid -> (vx, vy) px/frame last observed velocity
+        self._last_valid_dir: Dict[int, Tuple[float, float]] = {}  # tid -> last non-trivial (dx, dy)
         self._last_box = {}    # tid -> (x1, y1, x2, y2) last seen bbox
         self._start = {}       # tid -> first centroid, for the displacement gate
         self._age = {}         # tid -> frames seen, for the stable-id trust rule
@@ -944,6 +945,8 @@ class ZoneCounter:
             self._first_cls[new] = list(self._first_cls[old])
         if old in self._start:          # keeps the displacement anchor
             self._start[new] = self._start[old]
+        if old in self._last_valid_dir:
+            self._last_valid_dir.setdefault(new, self._last_valid_dir[old])
         self._age[new] = self._age.get(new, 0) + self._age.get(old, 0)
         if count_as_suppressed:
             self.suppressed += 1
@@ -972,6 +975,7 @@ class ZoneCounter:
                 self.trails.pop(tid, None)
                 self._prev.pop(tid, None)
                 self._vel.pop(tid, None)
+                self._last_valid_dir.pop(tid, None)
                 self._last_box.pop(tid, None)
                 self._start.pop(tid, None)
                 self._first_cls.pop(tid, None)
@@ -1023,7 +1027,7 @@ class ZoneCounter:
         polys, contours = self._ensure_zone_geometry_cache()
         # truck/bus boxes this frame, for cabin suppression (raw class: a truck
         # flickering to car for one frame is rare and cheap to miss)
-        truck_boxes = ([dets.xyxy[j] for j in range(len(dets))
+        truck_boxes = ([(j, dets.xyxy[j]) for j in range(len(dets))
                         if int(dets.class_id[j]) in self.TRUCK_CLS]
                        if dets.class_id is not None else [])
         # Rows the detector demoted truck->car by size (detector.py) carry a
@@ -1069,7 +1073,11 @@ class ZoneCounter:
             self._last_box[tid] = bbox
             if prev is not None and prev_seen is not None:
                 dt_f = max(1, self._frame_idx - prev_seen)
-                self._vel[tid] = ((pt[0] - prev[0]) / dt_f, (pt[1] - prev[1]) / dt_f)
+                step_dx = pt[0] - prev[0]
+                step_dy = pt[1] - prev[1]
+                self._vel[tid] = (step_dx / dt_f, step_dy / dt_f)
+                if math.hypot(step_dx, step_dy) >= 2.0:
+                    self._last_valid_dir[tid] = (step_dx, step_dy)
             else:
                 self._vel.setdefault(tid, (0.0, 0.0))
             self._last_area[tid] = area
@@ -1195,36 +1203,40 @@ class ZoneCounter:
                 ghost = self._match_ghost(zi, tid, live)
                 sx, sy = self._start[ghost] if (ghost is not None and ghost in self._start) else self._start[tid]
                 # Filter 1: displacement gate — static FP (bush) never counts.
+                still_escaped = False
                 if (pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 < self.min_disp2:
                     still = self._zone_still.setdefault(tid, {})
                     still[zi] = still.get(zi, 0) + 1
                     if (still[zi] >= self.still_count_frames
                             and conf >= self.still_min_conf):
                         still.pop(zi)
+                        still_escaped = True
                     else:
                         continue
-                if not self._is_direction_allowed(pt[0] - sx, pt[1] - sy, zi):
+                dir_dx = pt[0] - sx
+                dir_dy = pt[1] - sy
+                if still_escaped and math.hypot(dir_dx, dir_dy) <= 1e-9 and tid in self._last_valid_dir:
+                    dir_dx, dir_dy = self._last_valid_dir[tid]
+                if not self._is_direction_allowed(dir_dx, dir_dy, zi):
                     dir_rejected = True
                     continue
                 vote = self._resolved_class(tid, cls)
                 cabin_box = (vote == self.CAR_CLS
                              or (car_demoted is not None
                                  and bool(car_demoted[i])))
-                other_trucks = ([dets.xyxy[j] for j in range(len(dets))
-                                 if j != i and int(dets.class_id[j]) in self.TRUCK_CLS]
-                                if dets.class_id is not None else [])
-                if (cabin_box and other_trucks
-                        and not (flags is not None and bool(flags[i]))
-                        and self._inside_truck(dets.xyxy[i], other_trucks,
-                                               self.cabin_iou,
-                                               self.cabin_area_ratio)):
-                    self._counted[zi].add(tid)
-                    self._counted_track_zone[tid] = zi
-                    self.suppressed_cabin += 1
-                    if self._single_count_per_track:
-                        matched = True
-                        break
-                    continue
+                if (cabin_box and truck_boxes
+                        and not (flags is not None and bool(flags[i]))):
+                    other_trucks = [box for j, box in truck_boxes if j != i]
+                    if other_trucks and self._inside_truck(
+                        dets.xyxy[i], other_trucks, self.cabin_iou, self.cabin_area_ratio
+                    ):
+                        self._counted[zi].add(tid)
+                        self._counted_track_zone[tid] = zi
+                        self.suppressed_cabin += 1
+                        if self._single_count_per_track:
+                            matched = True
+                            break
+                        continue
                 if not trusted and self._is_jitter_duplicate(zi, pt, now):
                     self._counted[zi].add(tid)
                     self._counted_track_zone[tid] = zi
@@ -1298,6 +1310,7 @@ class ZoneCounter:
             self.trails.clear()
             self._prev.clear()
             self._vel.clear()
+            self._last_valid_dir.clear()
             self._last_box.clear()
             self._start.clear()
             self._first_cls.clear()

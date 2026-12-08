@@ -628,7 +628,7 @@ class BatchInferenceCoordinator:
     """Micro-batch raw GPU inference across multiple _ai_worker threads."""
 
     def __init__(self, det, gpu_lock: threading.Lock, max_batch: int,
-                 batch_window_ms: float = 10.0,
+                 batch_window_ms: float = 4.0,
                  stop_event: threading.Event | None = None):
         self.det = det
         self.gpu_lock = gpu_lock
@@ -664,13 +664,15 @@ class BatchInferenceCoordinator:
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=timeout)
 
-    def submit(self, frame: np.ndarray, timeout: float | None = None) -> sv.Detections:
+    def submit(self, frame: np.ndarray, timeout: float | None = None, *,
+               return_timing: bool = False):
         done = threading.Event()
-        result_slot: list = [None, None]
+        result_slot: list = [None, None, 0.0, 0.0]  # [dets, exc, qwait, gpu_infer]
+        t_submit = time.perf_counter()
         with self._cond:
             if self._is_stopping():
                 raise RuntimeError("BatchInferenceCoordinator is stopped")
-            self._pending.append((frame, done, result_slot))
+            self._pending.append((frame, done, result_slot, t_submit))
             self._cond.notify()
         if timeout is not None:
             if not done.wait(timeout=timeout):
@@ -683,6 +685,8 @@ class BatchInferenceCoordinator:
                 raise RuntimeError("BatchInferenceCoordinator stopped")
         if result_slot[1] is not None:
             raise result_slot[1]
+        if return_timing:
+            return result_slot[0], result_slot[2], result_slot[3]
         return result_slot[0]
 
     def _run(self) -> None:
@@ -706,30 +710,34 @@ class BatchInferenceCoordinator:
                 frames = [item[0] for item in batch]
                 try:
                     with self.gpu_lock:
+                        t_gpu_start = time.perf_counter()
                         if hasattr(self.det, "predict_raw_batch"):
                             outputs = self.det.predict_raw_batch(frames)
                         elif hasattr(self.det, "predict_raw"):
                             outputs = [self.det.predict_raw(f) for f in frames]
                         else:
                             outputs = [self.det.detect(f) for f in frames]
+                        t_gpu = max(0.0, time.perf_counter() - t_gpu_start)
                     if len(outputs) != len(batch):
                         raise ValueError(
                             f"batch inference returned {len(outputs)} outputs "
                             f"for {len(batch)} frames"
                         )
                 except Exception as exc:
-                    for _, done, slot in batch:
+                    for _, done, slot, _ in batch:
                         slot[1] = exc
                         done.set()
                 else:
-                    for (_, done, slot), dets in zip(batch, outputs):
+                    for (_, done, slot, t_sub), dets in zip(batch, outputs):
                         slot[0] = dets
+                        slot[2] = max(0.0, t_gpu_start - t_sub)
+                        slot[3] = t_gpu
                         done.set()
         finally:
             with self._cond:
                 leftover = self._pending[:]
                 self._pending.clear()
-            for _, done, slot in leftover:
+            for _, done, slot, _ in leftover:
                 slot[1] = RuntimeError("BatchInferenceCoordinator stopped")
                 done.set()
 
@@ -922,22 +930,27 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             # heuristics never stall other nodes waiting on TensorRT.
             t = time.perf_counter()
             if batch_coordinator is not None and hasattr(det, "postprocess"):
-                pred_dets = batch_coordinator.submit(frame)
+                pred_dets, t_qwait, t_gpu = batch_coordinator.submit(frame, return_timing=True)
+                t_post_start = time.perf_counter()
                 overrides = det_overrides.copy() if det_overrides else {}
                 fh = (int(frame.shape[0])
                       if hasattr(frame, "shape") and len(frame.shape) >= 2 else None)
                 raw_dets = det.postprocess(pred_dets, frame_height=fh, **overrides)
+                t_infer = t_gpu + max(0.0, time.perf_counter() - t_post_start)
             elif hasattr(det, "predict_raw") and hasattr(det, "postprocess"):
+                t_qwait = 0.0
                 with gpu_lock:
                     pred_dets = det.predict_raw(frame)
                     overrides = dict(det_overrides) if det_overrides else {}
                 fh = (int(frame.shape[0])
                       if hasattr(frame, "shape") and len(frame.shape) >= 2 else None)
                 raw_dets = det.postprocess(pred_dets, frame_height=fh, **overrides)
+                t_infer = time.perf_counter() - t
             else:
+                t_qwait = 0.0
                 with gpu_lock:
                     raw_dets = det.detect(frame, **(det_overrides or {}))
-            t_infer = time.perf_counter() - t
+                t_infer = time.perf_counter() - t
             t = time.perf_counter()
             dets = counter.track(raw_dets, frame)
             t_track = time.perf_counter() - t
@@ -1020,7 +1033,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                 "session_starts": list(session_starts),
             })
 
-        prof.tick_ai(len(dets), infer=t_infer, track=t_track, acquire=t_acquire)
+        prof.tick_ai(len(dets), infer=t_infer, qwait=t_qwait, track=t_track, acquire=t_acquire)
         prof.maybe_log()
 
     if writer is not None:
@@ -1418,7 +1431,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         det=det,
         gpu_lock=gpu_lock,
         max_batch=max(1, len(nodes)),
-        batch_window_ms=10.0,
+        batch_window_ms=float(cfg.get("detector", {}).get("batch_window_ms", 4.0)),
         stop_event=stop,
     ).start()
 

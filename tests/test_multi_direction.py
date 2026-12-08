@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import threading
 import time
 
 import numpy as np
@@ -335,3 +336,146 @@ def test_api_zones_endpoints_and_csv_row_per_direction(monkeypatch, tmp_path):
         srv.register_zone_update_hook(None)
         srv.clear_commands("dir_node")
         srv.nodes_state.pop("dir_node", None)
+
+
+# ---------------------------------------------------------------------------
+# 5. Stopped-vehicle direction fallback, truck_boxes reuse & pipeline perf
+# ---------------------------------------------------------------------------
+
+def test_still_escape_hatch_uses_last_valid_direction():
+    """Vehicle that moved down, then stopped at birth spot (dx=0, dy=0) still counts in down zone."""
+    poly = [[100, 100], [500, 100], [500, 500], [100, 500]]
+    zc = ZoneCounter(
+        [
+            {"id": "z_up", "name": "Arah ke Sokaraja", "direction": "up", "points": poly},
+            {"id": "z_down", "name": "Arah ke Alun-Alun", "direction": "down", "points": poly},
+        ],
+        class_labels={2: "mobil", 3: "motor", 7: "truk/bus"},
+        min_displacement_px=30.0,
+        still_count_frames=3,
+        still_min_conf=0.35,
+        dedup_cooldown_sec=0.0,
+        min_track_frames=2,
+    )
+    t = time.monotonic()
+    # Frame 1: birth at (250, 200) inside zone
+    zc.update(_dets([[230, 180, 270, 220]], [2], tid=[10]), now=t)
+    # Frame 2: moves DOWN +2px (records _last_valid_dir=(0, +2), still < min_disp=30)
+    zc.update(_dets([[230, 182, 270, 222]], [2], tid=[10]), now=t + 0.1)
+    # Frame 3: slight sub-2px jitter (-1.5px) -> _last_valid_dir stays (0, +2)
+    zc.update(_dets([[230, 180.5, 270, 220.5]], [2], tid=[10]), now=t + 0.2)
+    # Frame 4: settles at (250, 200) -> dx=0, dy=0 triggers still_count_frames=3 escape hatch
+    ev = zc.update(_dets([[230, 180, 270, 220]], [2], tid=[10]), now=t + 0.3)
+
+    assert len(ev) == 1
+    assert ev[0]["zone_name"] == "Arah ke Alun-Alun"
+    assert zc.get_counts_by_direction() == {
+        "Arah ke Sokaraja": {"motor": 0, "mobil": 0, "truk": 0},
+        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "truk": 0},
+    }
+
+
+def test_truck_boxes_reuse_preserves_cabin_suppression_and_truck_count():
+    """Reusing precomputed truck_boxes suppresses truck cabin without affecting real cars or trucks."""
+    poly = [[0, 0], [800, 0], [800, 600], [0, 600]]
+    zc = ZoneCounter(
+        [{"name": "Utama", "direction": "all", "points": poly}],
+        class_labels={2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"},
+        min_displacement_px=0.0,
+        dedup_cooldown_sec=0.0,
+        min_track_frames=1,
+        cabin_iou=0.6,
+        cabin_area_ratio=0.55,
+    )
+    # Truck (tid=1, cls=7, big box), Cabin (tid=2, cls=2, small box inside truck), Real Car (tid=3, cls=2, outside)
+    dets = _dets(
+        [
+            [100, 100, 340, 340],
+            [140, 200, 220, 280],
+            [500, 200, 620, 320],
+        ],
+        [7, 2, 2],
+        tid=[1, 2, 3],
+    )
+    ev = zc.update(dets, now=time.monotonic())
+    assert len(ev) == 2
+    assert zc.suppressed_cabin == 1
+    assert zc.total == 2
+    assert dict(zc.total_by_class) == {"truk/bus": 1, "mobil": 1}
+
+
+def test_detector_single_tensor_transfer_and_polygon_bounds_cache(monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    from src.core import detector as det_mod
+
+    class _DataBoxes:
+        def __init__(self, rows):
+            self.data = torch.tensor(rows, dtype=torch.float32)
+
+        def __len__(self):
+            return len(self.data)
+
+    d = det_mod.Detector.__new__(det_mod.Detector)
+    d.conf = 0.2
+    d.min_area = 20
+    d.truck_min_area = 12000.0
+    d.car_min_area = 3000.0
+    d.truck_min_height_ratio = 0.06
+    d.perspective_scaling = True
+    d.y_ref_far = None
+    d.y_ref_mid = None
+    d.y_ref_near = None
+    d.scale_far = 0.45
+    d.scale_near = 1.85
+    d._poly_bounds_cache = None
+
+    raw = d._result_to_raw_detections(SimpleNamespace(
+        boxes=_DataBoxes([
+            [10.0, 20.0, 90.0, 100.0, 0.85, 2.0],
+            [0.0, 0.0, 2.0, 2.0, 0.95, 3.0],
+            [200.0, 200.0, 320.0, 320.0, 0.10, 7.0],
+        ])
+    ))
+    assert len(raw) == 1
+    assert list(raw.class_id) == [2]
+    assert np.allclose(raw.xyxy, [[10.0, 20.0, 90.0, 100.0]])
+
+    calls = {"n": 0}
+    orig_extract = det_mod._extract_polygon_y_bounds
+
+    def _counted_extract(polys):
+        calls["n"] += 1
+        return orig_extract(polys)
+
+    monkeypatch.setattr(det_mod, "_extract_polygon_y_bounds", _counted_extract)
+    zones = [sv.PolygonZone(polygon=np.array([[100, 300], [800, 300], [800, 600], [100, 600]], dtype=np.float32))]
+    sample = _dets([[200, 350, 260, 410]], [2], tid=[1])
+    d._apply_size_heuristics(sample, polygons=zones, frame_height=720)
+    d._apply_size_heuristics(sample, polygons=zones, frame_height=720)
+    assert calls["n"] == 1
+
+
+def test_batch_coordinator_returns_separated_qwait_and_infer_timing():
+    import main as main_mod
+
+    class _SlowDet:
+        def predict_raw_batch(self, frames):
+            time.sleep(0.01)
+            return [sv.Detections.empty() for _ in frames]
+
+    coord = main_mod.BatchInferenceCoordinator(
+        _SlowDet(), threading.Lock(), max_batch=2, batch_window_ms=4.0
+    ).start()
+    try:
+        frame = np.zeros((16, 16, 3), dtype=np.uint8)
+        dets_plain = coord.submit(frame, timeout=2.0)
+        assert isinstance(dets_plain, sv.Detections)
+
+        dets, qwait, gpu_sec = coord.submit(frame, timeout=2.0, return_timing=True)
+        assert isinstance(dets, sv.Detections)
+        assert qwait >= 0.0
+        assert gpu_sec >= 0.005
+    finally:
+        coord.stop(timeout=2.0)
+
