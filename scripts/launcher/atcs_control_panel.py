@@ -15,10 +15,15 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 import urllib.error
 import urllib.request
 import webbrowser
+
+try:
+    import yaml
+except Exception:  # pragma: no cover - optional fallback if PyYAML missing
+    yaml = None
 
 STATE_OFF = "OFF"
 STATE_STARTING = "STARTING"
@@ -46,6 +51,10 @@ THEME = {
     "btn_off_active": "#b91c1c",
     "btn_dash": "#0f294a",
     "btn_dash_active": "#173a66",
+    "btn_manual": "#eab308",
+    "btn_manual_active": "#ca8a04",
+    "btn_manual_fg": "#0f294a",
+    "input_bg": "#182232",
     "btn_disabled_bg": "#1e293b",
     "btn_disabled_fg": "#64748b",
 }
@@ -174,6 +183,42 @@ def _default_project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def load_node_choices(project_root: Path | str | None = None) -> list[tuple[str, str]]:
+    """Read (node_id, nama) pairs from config/nodes.yaml; return [] on error."""
+    if yaml is None:
+        return []
+    root = Path(project_root) if project_root else _default_project_root()
+    nodes_file = root / "config" / "nodes.yaml"
+    if not nodes_file.is_file():
+        return []
+    try:
+        raw = yaml.safe_load(nodes_file.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, dict):
+        return []
+    entries = raw.get("nodes")
+    if not isinstance(entries, list):
+        return []
+    out: list[tuple[str, str]] = []
+    for item in entries:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        nid = str(item["id"]).strip()
+        if not nid:
+            continue
+        nama = str(item.get("nama") or nid).strip() or nid
+        out.append((nid, nama))
+    return out
+
+
+def format_node_choice(node_id: str, nama: str) -> str:
+    """Format node entry for Combobox display."""
+    nid = str(node_id).strip()
+    label = str(nama or nid).strip() or nid
+    return f"{nid} - {label}" if label != nid else nid
+
+
 class ATCSController:
     """Headless state machine and process lifecycle controller for Smart ATCS."""
 
@@ -186,6 +231,7 @@ class ATCSController:
         health_checker=None,
         shutdown_poster=None,
         process_spawner=None,
+        manual_spawner=None,
         pid_checker=None,
         pid_terminator=None,
         clock=None,
@@ -202,10 +248,13 @@ class ATCSController:
         self.stderr_log = self.logs_dir / "launcher_stderr.log"
         self.python_exe = self.project_root / "env" / "Scripts" / "python.exe"
         self.main_script = self.project_root / "main.py"
+        self.manual_script = self.project_root / "scripts" / "manual_counter.py"
+        self.manual_log = self.logs_dir / "manual_counter.log"
 
         self._health_checker = health_checker or default_check_health
         self._shutdown_poster = shutdown_poster or default_post_shutdown
         self._custom_spawner = process_spawner
+        self._custom_manual_spawner = manual_spawner
         self._pid_checker = pid_checker or is_pid_running
         self._pid_terminator = pid_terminator or terminate_pid
         self._clock = clock or time.monotonic
@@ -215,6 +264,8 @@ class ATCSController:
         self._lock = threading.Lock()
         self.state = STATE_OFF
         self._proc = None
+        self._manual_proc = None
+        self.manual_node_id: str | None = None
         self._pending_browser_open = False
         self.last_error = ""
         self.last_checked_at = "--:--:--"
@@ -271,6 +322,7 @@ class ATCSController:
         """Poll backend health and update state machine."""
         healthy = bool(self._health_checker(self.health_url))
         checked_at = time.strftime("%H:%M:%S")
+        manual_running = self.is_manual_counting_running()
         with self._lock:
             self.last_checked_at = checked_at
             if healthy:
@@ -284,6 +336,8 @@ class ATCSController:
                     "just_started": just_started,
                     "error": "",
                     "checked_at": checked_at,
+                    "manual_running": manual_running,
+                    "manual_node_id": self.manual_node_id,
                 }
 
             if self.state == STATE_STARTING:
@@ -302,6 +356,8 @@ class ATCSController:
                     "just_started": False,
                     "error": self.last_error,
                     "checked_at": checked_at,
+                    "manual_running": manual_running,
+                    "manual_node_id": self.manual_node_id,
                 }
 
             pid = self.read_pid()
@@ -316,6 +372,8 @@ class ATCSController:
                 "just_started": False,
                 "error": self.last_error,
                 "checked_at": checked_at,
+                "manual_running": manual_running,
+                "manual_node_id": self.manual_node_id,
             }
 
     def start(self) -> dict:
@@ -463,6 +521,144 @@ class ATCSController:
             "forced": forced,
         }
 
+    def build_manual_counting_cmd(self, node_id: str | None = None) -> list[str]:
+        """Build command-line arguments for scripts/manual_counter.py."""
+        cmd = [
+            str(self.python_exe),
+            str(self.manual_script),
+            "--api-url",
+            self.dashboard_url,
+        ]
+        nid = str(node_id).strip() if node_id else ""
+        if nid:
+            cmd.extend(["--node", nid])
+        return cmd
+
+    def _spawn_manual_default(self, cmd: list[str]):
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        log_f = open(self.manual_log, "a", encoding="utf-8")
+        try:
+            return subprocess.Popen(
+                cmd,
+                cwd=str(self.project_root),
+                stdout=log_f,
+                stderr=log_f,
+                creationflags=flags,
+            )
+        finally:
+            log_f.close()
+
+    def is_manual_counting_running(self) -> bool:
+        """Return True if the manual_counter.py child process is still alive."""
+        with self._lock:
+            proc = self._manual_proc
+            if proc is None:
+                return False
+            try:
+                if proc.poll() is None:
+                    return True
+            except Exception:
+                pass
+            self._manual_proc = None
+            self.manual_node_id = None
+            return False
+
+    def start_manual_counting(self, node_id: str | None = None) -> dict:
+        """Launch scripts/manual_counter.py for the selected node without duplicates."""
+        clean_node = str(node_id).strip() if node_id else ""
+        target_node = clean_node or None
+        with self._lock:
+            if self._manual_proc is not None:
+                try:
+                    if self._manual_proc.poll() is None:
+                        return {
+                            "ok": False,
+                            "running": True,
+                            "already_running": True,
+                            "node_id": self.manual_node_id,
+                            "message": "Jendela Manual Counting sudah berjalan.",
+                        }
+                except Exception:
+                    pass
+                self._manual_proc = None
+                self.manual_node_id = None
+
+            if self._custom_manual_spawner is None:
+                if not self.python_exe.is_file():
+                    return {
+                        "ok": False,
+                        "running": False,
+                        "already_running": False,
+                        "node_id": None,
+                        "message": f"Python env tidak ditemukan: {self.python_exe}",
+                    }
+                if not self.manual_script.is_file():
+                    return {
+                        "ok": False,
+                        "running": False,
+                        "already_running": False,
+                        "node_id": None,
+                        "message": f"File manual_counter.py tidak ditemukan: {self.manual_script}",
+                    }
+
+            cmd = self.build_manual_counting_cmd(target_node)
+            try:
+                proc = (
+                    self._custom_manual_spawner(cmd, self.project_root)
+                    if self._custom_manual_spawner is not None
+                    else self._spawn_manual_default(cmd)
+                )
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "running": False,
+                    "already_running": False,
+                    "node_id": None,
+                    "message": f"Gagal membuka Manual Counting: {exc}",
+                }
+
+            self._manual_proc = proc
+            self.manual_node_id = target_node
+            return {
+                "ok": True,
+                "running": True,
+                "already_running": False,
+                "pid": getattr(proc, "pid", None),
+                "node_id": target_node,
+                "cmd": cmd,
+                "message": "Jendela Manual Counting dibuka.",
+            }
+
+    def stop_manual_counting(self) -> bool:
+        """Terminate manual_counter.py if still running when panel closes."""
+        with self._lock:
+            proc = self._manual_proc
+            self._manual_proc = None
+            self.manual_node_id = None
+        if proc is None:
+            return False
+        try:
+            if proc.poll() is not None:
+                return False
+        except Exception:
+            return False
+        try:
+            proc.terminate()
+            if hasattr(proc, "wait"):
+                try:
+                    proc.wait(timeout=2.0)
+                    return True
+                except Exception:
+                    pass
+            if proc.poll() is None and hasattr(proc, "kill"):
+                proc.kill()
+        except OSError:
+            pid = getattr(proc, "pid", None)
+            if pid:
+                self._pid_terminator(int(pid))
+        return True
+
 
 class ATCSControlPanelApp:
     """Tkinter desktop GUI for starting, monitoring, and stopping Smart ATCS."""
@@ -481,6 +677,8 @@ class ATCSControlPanelApp:
         self._poll_in_flight = False
         self._poll_after_id: str | None = None
         self._closing = False
+        self._node_choices = load_node_choices(self.controller.project_root)
+        self._choice_to_node_id: dict[str, str | None] = {}
 
         self._configure_window()
         self._build_ui()
@@ -491,12 +689,13 @@ class ATCSControlPanelApp:
             detail="Tekan tombol ON untuk menjalankan server dan kamera.",
             checked_at="--:--:--",
         )
+        self._render_manual_state(False)
         self._trigger_poll()
         self._schedule_next_poll()
 
     def _configure_window(self) -> None:
         self.root.title("Smart ATCS Banyumas - Panel Kontrol")
-        width, height = 460, 360
+        width, height = 460, 455
         self.root.configure(bg=THEME["bg"])
         self.root.resizable(False, False)
         screen_w = self.root.winfo_screenwidth()
@@ -638,7 +837,109 @@ class ATCSControlPanelApp:
             height=2,
             cursor="hand2",
         )
-        self.btn_dashboard.pack(fill="x")
+        self.btn_dashboard.pack(fill="x", pady=(0, 12))
+
+        manual_card = tk.Frame(
+            body,
+            bg=THEME["card"],
+            highlightthickness=1,
+            highlightbackground=THEME["border"],
+            bd=0,
+        )
+        manual_card.pack(fill="x")
+
+        manual_inner = tk.Frame(manual_card, bg=THEME["card"])
+        manual_inner.pack(fill="both", expand=True, padx=12, pady=10)
+
+        manual_head = tk.Frame(manual_inner, bg=THEME["card"])
+        manual_head.pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            manual_head,
+            text="ALAT VALIDASI / MANUAL COUNTING",
+            bg=THEME["card"],
+            fg=THEME["ink_muted"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(side="left")
+
+        self.manual_status_label = tk.Label(
+            manual_head,
+            text="",
+            bg=THEME["card"],
+            fg=THEME["yellow"],
+            font=("Consolas", 8, "bold"),
+            anchor="e",
+        )
+        self.manual_status_label.pack(side="right")
+
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "ATCS.TCombobox",
+            fieldbackground=THEME["input_bg"],
+            background=THEME["header"],
+            foreground=THEME["ink"],
+            arrowcolor=THEME["yellow"],
+            bordercolor=THEME["border"],
+            lightcolor=THEME["border"],
+            darkcolor=THEME["border"],
+            selectbackground=THEME["header"],
+            selectforeground=THEME["ink"],
+            padding=4,
+        )
+        style.map(
+            "ATCS.TCombobox",
+            fieldbackground=[("readonly", THEME["input_bg"])],
+            foreground=[("readonly", THEME["ink"])],
+            selectbackground=[("readonly", THEME["input_bg"])],
+            selectforeground=[("readonly", THEME["ink"])],
+        )
+
+        manual_row = tk.Frame(manual_inner, bg=THEME["card"])
+        manual_row.pack(fill="x")
+
+        combo_values = [
+            format_node_choice(nid, nama) for nid, nama in self._node_choices
+        ]
+        self._choice_to_node_id = {
+            format_node_choice(nid, nama): nid for nid, nama in self._node_choices
+        }
+        if not combo_values:
+            combo_values = ["(Otomatis / Default)"]
+            self._choice_to_node_id["(Otomatis / Default)"] = None
+
+        self.manual_node_var = tk.StringVar(value=combo_values[0])
+        self.manual_combo = ttk.Combobox(
+            manual_row,
+            textvariable=self.manual_node_var,
+            values=combo_values,
+            state="readonly",
+            style="ATCS.TCombobox",
+            font=("Segoe UI", 9),
+        )
+        self.manual_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.btn_manual = tk.Button(
+            manual_row,
+            text="Manual Counting",
+            command=self._handle_manual_counting_click,
+            bg=THEME["btn_manual"],
+            fg=THEME["btn_manual_fg"],
+            activebackground=THEME["btn_manual_active"],
+            activeforeground=THEME["btn_manual_fg"],
+            disabledforeground=THEME["btn_disabled_fg"],
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+        self.btn_manual.pack(side="right")
 
         bottom_bar = tk.Frame(self.root, bg=THEME["bottom_bar"], height=28)
         bottom_bar.pack(fill="x", side="bottom")
@@ -731,6 +1032,48 @@ class ATCSControlPanelApp:
                 cursor="arrow",
             )
 
+    def _render_manual_state(self, running: bool, note: str = "") -> None:
+        if running:
+            self.btn_manual.configure(
+                state="disabled",
+                text="Sedang Berjalan",
+                bg=THEME["btn_disabled_bg"],
+                cursor="arrow",
+            )
+            self.manual_combo.configure(state="disabled")
+            self.manual_status_label.configure(
+                text=note or "● Sedang berjalan",
+                fg=THEME["yellow"],
+            )
+        else:
+            self.btn_manual.configure(
+                state="normal",
+                text="Manual Counting",
+                bg=THEME["btn_manual"],
+                cursor="hand2",
+            )
+            self.manual_combo.configure(state="readonly")
+            self.manual_status_label.configure(
+                text=note,
+                fg="#ef4444" if note else THEME["ink_secondary"],
+            )
+
+    def _handle_manual_counting_click(self) -> None:
+        selected_label = self.manual_node_var.get()
+        node_id = self._choice_to_node_id.get(selected_label)
+        res = self.controller.start_manual_counting(node_id)
+        if res.get("ok"):
+            self._render_manual_state(True)
+        elif res.get("already_running"):
+            self._render_manual_state(True, note="● Sudah berjalan")
+        else:
+            self._render_manual_state(False, note="Gagal membuka")
+            messagebox.showerror(
+                "Manual Counting",
+                res.get("message", "Gagal membuka jendela Manual Counting."),
+                parent=self.root,
+            )
+
     def _open_dashboard(self) -> None:
         try:
             webbrowser.open(self.controller.dashboard_url)
@@ -776,6 +1119,7 @@ class ATCSControlPanelApp:
             detail=res.get("error", ""),
             checked_at=res.get("checked_at"),
         )
+        self._render_manual_state(bool(res.get("manual_running")))
         if res.get("just_started"):
             self._open_dashboard()
 
@@ -861,6 +1205,7 @@ class ATCSControlPanelApp:
 
     def _destroy_window(self) -> None:
         self._closing = True
+        self.controller.stop_manual_counting()
         if self._poll_after_id is not None:
             try:
                 self.root.after_cancel(self._poll_after_id)

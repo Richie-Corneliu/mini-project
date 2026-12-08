@@ -32,7 +32,9 @@ from src.utils.stats_store import (
 from src.utils.zone_store import (
     create_node_entry,
     delete_node_entry,
+    normalize_zones,
     persist_zone,
+    save_zones,
     update_node_entry,
 )
 
@@ -181,11 +183,13 @@ def load_node_registry(path=None):
     for node in nodes:
         if "source" in node:
             node["source"] = _expand_source(node["source"])
+        if isinstance(node, dict) and node.get("zones") is not None:
+            node["zones"] = normalize_zones(node["zones"], allow_empty=True)
     return nodes
 
 
 def _blank_state():
-    return {"motor": 0, "mobil": 0, "truk": 0, "occupancy": 0,
+    return {"motor": 0, "mobil": 0, "truk": 0, "by_direction": {}, "occupancy": 0,
             "status": "LANCAR", "fps": 0.0, "last_seen": 0.0,
             "start_time": 0.0, "peak_occupancy": 0, "hourly_counts": {},
             "slot_counts": {}, "session_starts": [], "reconnecting": False}
@@ -221,7 +225,21 @@ def _status_for(occupancy: int) -> str:
     return "LANCAR"
 
 
-def _clean_buckets(raw):
+def _clean_by_direction(raw):
+    out = {}
+    for raw_name, bucket in (raw or {}).items():
+        name = str(raw_name).strip()
+        if not name or not isinstance(bucket, dict):
+            continue
+        out[name] = {
+            "motor": max(0, int(bucket.get("motor", 0))),
+            "mobil": max(0, int(bucket.get("mobil", 0))),
+            "truk": max(0, int(bucket.get("truk", bucket.get("truk/bus", 0)))),
+        }
+    return out
+
+
+def _clean_buckets(raw, include_by_direction: bool = False):
     """Normalize hour or 15m slot buckets to {key: {motor, mobil, truk, total}}."""
     out = {}
     for key, bucket in (raw or {}).items():
@@ -232,14 +250,22 @@ def _clean_buckets(raw):
                 "truk": int(bucket.get("truk", bucket.get("truk/bus", 0))),
             }
             b["total"] = max(int(bucket.get("total") or 0), sum(b.values()))
+            if include_by_direction:
+                bd = _clean_by_direction(bucket.get("by_direction"))
+                if bd:
+                    b["by_direction"] = bd
         else:
             b = {"motor": 0, "mobil": 0, "truk": 0, "total": int(bucket or 0)}
         out[str(key)] = b
     return out
 
 
-_clean_hourly = _clean_buckets
-_clean_slots = _clean_buckets
+def _clean_hourly(raw):
+    return _clean_buckets(raw, include_by_direction=False)
+
+
+def _clean_slots(raw):
+    return _clean_buckets(raw, include_by_direction=True)
 
 
 def update_node_data(node_id: str, data: dict):
@@ -249,6 +275,8 @@ def update_node_data(node_id: str, data: dict):
         st["motor"] = int(data.get("motor", 0))
         st["mobil"] = int(data.get("mobil", 0))
         st["truk"] = int(data.get("truk", 0))
+        if "by_direction" in data:
+            st["by_direction"] = _clean_by_direction(data.get("by_direction"))
         st["occupancy"] = int(data.get("occupancy", 0))
         st["fps"] = round(float(data.get("fps", 0.0)), 1)
         st["start_time"] = float(data.get("start_time", st["start_time"]))
@@ -418,11 +446,13 @@ def _public_state(node_id, reg, st, now):
     last_seen = st.get("last_seen", 0.0)
     online = last_seen > 0 and (now - last_seen) <= STALE_SEC
     stream_status, stale_seconds = stream_health(st, now)
-    slots = {s: dict(b) for s, b in (st.get("slot_counts") or {}).items()}
+    slots = copy.deepcopy(st.get("slot_counts") or {})
     total = int(st["motor"]) + int(st["mobil"]) + int(st["truk"])
     avg_per_hour, avg_basis_label = _compute_avg_per_hour(
         total, slots, float(st.get("start_time") or 0.0), is_historical=False
     )
+    raw_zones = reg.get("zones") if isinstance(reg, dict) else None
+    zones = normalize_zones(raw_zones, allow_empty=True) if raw_zones is not None else []
     return {
         "nama": reg.get("nama", node_id),
         "lat": reg.get("lat"),
@@ -433,6 +463,8 @@ def _public_state(node_id, reg, st, now):
         "motor": st["motor"],
         "mobil": st["mobil"],
         "truk": st["truk"],
+        "by_direction": {d: dict(b) for d, b in (st.get("by_direction") or {}).items()},
+        "zones": zones,
         "occupancy": st["occupancy"],
         "fps": st["fps"],
         "start_time": st["start_time"],
@@ -455,6 +487,8 @@ def _historical_public_state(node_id: str, reg: dict, raw_node: dict) -> dict:
     avg_per_hour, avg_basis_label = _compute_avg_per_hour(
         total, slots, 0.0, is_historical=True
     )
+    raw_zones = reg.get("zones") if isinstance(reg, dict) else None
+    zones = normalize_zones(raw_zones, allow_empty=True) if raw_zones is not None else []
     return {
         "nama": reg.get("nama", node_id),
         "lat": reg.get("lat"),
@@ -465,6 +499,8 @@ def _historical_public_state(node_id: str, reg: dict, raw_node: dict) -> dict:
         "motor": counts["motor"],
         "mobil": counts["mobil"],
         "truk": counts["truk"],
+        "by_direction": {d: dict(b) for d, b in (norm.get("by_direction") or {}).items()},
+        "zones": zones,
         "occupancy": 0,
         "fps": 0.0,
         "start_time": 0.0,
@@ -517,6 +553,8 @@ def system_shutdown(request: Request):
 def _public_node_config(node: dict) -> dict:
     src = node.get("source")
     redacted = redact_url(_expand_source(src)) if src is not None else ""
+    raw_zones = node.get("zones")
+    zones = normalize_zones(raw_zones, allow_empty=True) if raw_zones is not None else []
     return {
         "id": node.get("id"),
         "nama": node.get("nama", node.get("id")),
@@ -528,7 +566,7 @@ def _public_node_config(node: dict) -> dict:
         "scale_near": node.get("scale_near"),
         "truck_min_height_ratio": node.get("truck_min_height_ratio"),
         "allowed_directions": node.get("allowed_directions"),
-        "zones": node.get("zones", []),
+        "zones": zones,
     }
 
 
@@ -726,6 +764,88 @@ def preview_focus(
     return {"preview": node_id, "ttl": ttl}
 
 
+def _scale_zone_points_if_normalized(pts, fw, fh):
+    if not isinstance(pts, list) or len(pts) < 3:
+        return pts
+    try:
+        pairs = [[float(p[0]), float(p[1])] for p in pts]
+    except (TypeError, ValueError, IndexError):
+        return pts
+    if fw and fh and all(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 for x, y in pairs):
+        return [[int(round(x * float(fw))), int(round(y * float(fh)))] for x, y in pairs]
+    return pairs
+
+
+def _prepare_zones_payload(payload, node_id: str) -> list[dict]:
+    if isinstance(payload, list):
+        raw_zones = payload
+        fw = fh = None
+    elif isinstance(payload, dict):
+        fw = payload.get("frame_width")
+        fh = payload.get("frame_height")
+        if "zones" in payload:
+            raw_zones = payload.get("zones")
+        elif "points" in payload:
+            raw_zones = [payload["points"]]
+        else:
+            raise ValueError("zones or points is required")
+    else:
+        raise ValueError("invalid zones payload")
+
+    if not (fw and fh):
+        fsize = get_node_frame_size(node_id)
+        if fsize is not None:
+            fw, fh = fsize
+
+    if isinstance(raw_zones, list):
+        scaled = []
+        is_flat_poly = (
+            len(raw_zones) >= 3
+            and all(isinstance(p, (list, tuple)) and len(p) == 2 and isinstance(p[0], (int, float)) for p in raw_zones)
+        )
+        items = [raw_zones] if is_flat_poly else raw_zones
+        for z in items:
+            if isinstance(z, dict):
+                zc = dict(z)
+                pts = zc.get("points") if zc.get("points") is not None else zc.get("polygon")
+                scaled_pts = _scale_zone_points_if_normalized(pts, fw, fh)
+                if "points" in zc or "polygon" not in zc:
+                    zc["points"] = scaled_pts
+                else:
+                    zc["polygon"] = scaled_pts
+                scaled.append(zc)
+            elif isinstance(z, (list, tuple)):
+                scaled.append(_scale_zone_points_if_normalized(list(z), fw, fh))
+            else:
+                scaled.append(z)
+        raw_zones = scaled
+    return normalize_zones(raw_zones, allow_empty=False, default_on_none=False)
+
+
+@app.put("/api/v1/nodes/{node_id}/zones", dependencies=[Depends(_require_api_key)])
+@app.post("/api/v1/nodes/{node_id}/zones", dependencies=[Depends(_require_api_key)])
+def save_node_zones(node_id: str, payload=Body(...)):
+    """Simpan daftar zona berlabel (atau poligon legacy) untuk satu node."""
+    with _lock:
+        hook = (_zone_update_hook
+                or getattr(app.state, "apply_node_zones", None)
+                or getattr(app.state, "zone_update_hook", None))
+        nodes_path = _zone_store_path
+    try:
+        prepared = _prepare_zones_payload(payload, node_id)
+        saved_zones = save_zones(node_id, prepared, path=nodes_path)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Node {node_id} not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    applied = False
+    if hook is not None:
+        hook(node_id, saved_zones)
+        applied = True
+    return {"node_id": node_id, "zones": saved_zones, "applied": applied}
+
+
 @app.post("/api/v1/control/{node_id}/{action}", dependencies=[Depends(_require_api_key)])
 def control_node(node_id: str, action: str,
                  payload: Optional[dict] = Body(default=None)):
@@ -739,6 +859,31 @@ def control_node(node_id: str, action: str,
         raise HTTPException(status_code=404, detail=f"unknown node {node_id}")
     applied = False
     if action == "update_zone":
+        if isinstance(payload, dict) and "zones" in payload:
+            try:
+                prepared = _prepare_zones_payload(payload, node_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            saved_zones = prepared
+            try:
+                saved_zones = save_zones(node_id, prepared, path=nodes_path)
+            except KeyError:
+                pass
+            if hook is not None:
+                hook(node_id, saved_zones)
+                applied = True
+                command = {"action": "update_zone", "zones": saved_zones, "applied": True}
+            else:
+                command = {"action": "update_zone", "zones": saved_zones}
+            with _command_lock:
+                COMMAND_QUEUE.setdefault(node_id, []).append(command)
+            return {
+                "node_id": node_id,
+                "action": action,
+                "queued": True,
+                "applied": applied,
+                "zones": saved_zones,
+            }
         # Trust boundary: payload comes from the browser, so every point is
         # re-checked as a 0.0-1.0 pair before it reaches the AI worker.
         points = (payload or {}).get("points")
@@ -833,7 +978,7 @@ def _resolve_export_state(node_id: str, target_date: str, reg_map: dict) -> dict
                     "motor": int(raw.get("motor", 0)),
                     "mobil": int(raw.get("mobil", 0)),
                     "truk": int(raw.get("truk", 0)),
-                    "slot_counts": {s: dict(b) for s, b in (raw.get("slot_counts") or {}).items()},
+                    "slot_counts": copy.deepcopy(raw.get("slot_counts") or {}),
                     "session_starts": list(raw.get("session_starts") or []),
                 }
         if node_id not in reg_map:
@@ -867,7 +1012,7 @@ def _format_csv_date(iso_date: str) -> str:
 @app.get("/api/v1/export-csv/{node_id}")
 @app.get("/api/v1/nodes/{node_id}/export-csv")
 def export_node_csv(node_id: str, date: Optional[str] = Query(default=None)):
-    """Laporan CSV interval 15 menit per simpang (96 slot + baris TOTAL).
+    """Laporan CSV interval 15 menit per simpang (baris per arah + baris TOTAL).
 
     BOM UTF-8 disisipkan agar Excel Windows langsung menampilkan kolom rapi.
     """
@@ -875,33 +1020,67 @@ def export_node_csv(node_id: str, date: Optional[str] = Query(default=None)):
     reg_map = _registry()
     st = _resolve_export_state(node_id, target_date, reg_map)
 
+    reg_node = reg_map.get(node_id) or {}
+    raw_zones = reg_node.get("zones") if isinstance(reg_node, dict) else None
+    zone_order = []
+    if raw_zones is not None:
+        for z in normalize_zones(raw_zones, allow_empty=True):
+            zname = str(z.get("name") or "").strip()
+            if zname and zname not in zone_order:
+                zone_order.append(zname)
+
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["Interval Waktu", "Motor", "Mobil", "Truk/Bus", "Total"])
+    writer.writerow(["Interval Waktu", "Arah", "Motor", "Mobil", "Truk/Bus", "Total"])
 
     slots = st.get("slot_counts") or {}
     starts = st.get("session_starts") or []
     slot_m = slot_b = slot_t = slot_tot = 0
     for skey in all_slot_keys():
+        interval_str = format_slot_interval(skey, starts)
         bucket = slots.get(skey, {})
         motor = int(bucket.get("motor", 0))
         mobil = int(bucket.get("mobil", 0))
         truk = int(bucket.get("truk", 0))
         tot = max(int(bucket.get("total", 0)), motor + mobil + truk)
-        slot_m += motor
-        slot_b += mobil
-        slot_t += truk
-        slot_tot += tot
-        writer.writerow([format_slot_interval(skey, starts), motor, mobil, truk, tot])
+        by_dir = bucket.get("by_direction")
+        if isinstance(by_dir, dict) and by_dir:
+            ordered_dirs = [n for n in zone_order if n in by_dir] + [
+                k for k in by_dir if k not in zone_order
+            ]
+            dir_m = dir_b = dir_t = 0
+            for dname in ordered_dirs:
+                db = by_dir[dname]
+                dm = int(db.get("motor", 0))
+                db_car = int(db.get("mobil", 0))
+                dt = int(db.get("truk", 0))
+                dtot = dm + db_car + dt
+                dir_m += dm
+                dir_b += db_car
+                dir_t += dt
+                writer.writerow([interval_str, dname, dm, db_car, dt, dtot])
+            sm = max(motor, dir_m)
+            sb_car = max(mobil, dir_b)
+            st_trk = max(truk, dir_t)
+            slot_m += sm
+            slot_b += sb_car
+            slot_t += st_trk
+            slot_tot += max(tot, sm + sb_car + st_trk)
+        else:
+            slot_m += motor
+            slot_b += mobil
+            slot_t += truk
+            slot_tot += tot
+            writer.writerow([interval_str, "Semua", motor, mobil, truk, tot])
 
     tm = max(slot_m, int(st.get("motor", 0))) if slots else int(st.get("motor", 0))
     tb = max(slot_b, int(st.get("mobil", 0))) if slots else int(st.get("mobil", 0))
     tt = max(slot_t, int(st.get("truk", 0))) if slots else int(st.get("truk", 0))
     grand = max(slot_tot, tm + tb + tt)
-    writer.writerow(["TOTAL", tm, tb, tt, grand])
+    writer.writerow(["TOTAL", "Semua", tm, tb, tt, grand])
 
-    node_nama = (reg_map.get(node_id) or {}).get("nama")
+    node_nama = reg_node.get("nama")
     safe_name = _sanitize_csv_name(node_nama, node_id)
     date_ddmmyyyy = _format_csv_date(target_date)
     filename = f"laporan_counting_{safe_name}_{date_ddmmyyyy}.csv"

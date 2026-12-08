@@ -64,6 +64,93 @@ from .detector import (
 )
 
 
+ZONE_COLOR_PALETTE: Tuple[str, ...] = ("#22c55e", "#38bdf8", "#eab308", "#f97316")
+LEGACY_DEFAULT_COLOR: str = "#eab308"
+
+
+def _hex_to_bgr(color: Optional[str], default: Tuple[int, int, int] = (250, 206, 135)) -> Tuple[int, int, int]:
+    if not color or not isinstance(color, str):
+        return default
+    h = color.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    if len(h) != 6:
+        return default
+    try:
+        r = int(h[0:2], 16)
+        g = int(h[2:4], 16)
+        b = int(h[4:6], 16)
+        return (b, g, r)
+    except ValueError:
+        return default
+
+
+def _dir_bucket_key(label: str) -> str:
+    return "truk" if label == "truk/bus" or label.startswith("truk") else label
+
+
+def _parse_zone_entry(
+    z, idx: int, total_len: int
+) -> Tuple[sv.PolygonZone, dict, Optional[list], Optional[float]]:
+    """Parse sv.PolygonZone, labeled/legacy dict, or raw polygon into (PolygonZone, meta, ad, ang)."""
+    default_id = f"zone_{idx + 1}"
+    default_name = "Utama" if total_len == 1 else f"Zona {idx + 1}"
+    default_color = LEGACY_DEFAULT_COLOR if total_len == 1 else ZONE_COLOR_PALETTE[idx % len(ZONE_COLOR_PALETTE)]
+
+    if isinstance(z, dict):
+        raw_pts = z.get("points") if z.get("points") is not None else z.get("polygon")
+        pts = np.asarray(raw_pts, dtype=np.float32).reshape(-1, 2)
+        if pts.shape[0] < 3:
+            raise ValueError("polygon needs >= 3 points")
+        pz = sv.PolygonZone(polygon=pts)
+        ad = z.get("allowed_directions")
+        ang = z.get("flow_max_angle_deg")
+        if ad is not None:
+            _normalize_directions(ad)
+            pz.allowed_directions = ad
+        if ang is not None:
+            pz.flow_max_angle_deg = ang
+        zid = str(z.get("id") or default_id).strip() or default_id
+        zname = str(z.get("name") or default_name).strip() or default_name
+        zdir = str(z.get("direction") or "all").strip().lower() or "all"
+        if zdir not in ("all", "up", "down", "left", "right"):
+            raise ValueError(f"unknown zone direction: {zdir!r}")
+        zcolor = str(z.get("color") or default_color).strip() or default_color
+    elif isinstance(z, sv.PolygonZone):
+        pts = np.asarray(z.polygon, dtype=np.float32).reshape(-1, 2)
+        if pts.shape[0] < 3:
+            raise ValueError("polygon needs >= 3 points")
+        pz = z
+        ad = getattr(z, "allowed_directions", None)
+        ang = getattr(z, "flow_max_angle_deg", None)
+        if ad is not None:
+            _normalize_directions(ad)
+        zid = str(getattr(z, "zone_id", None) or default_id).strip() or default_id
+        zname = str(getattr(z, "zone_name", None) or getattr(z, "name", None) or default_name).strip() or default_name
+        zdir = str(getattr(z, "direction", None) or "all").strip().lower() or "all"
+        if zdir not in ("all", "up", "down", "left", "right"):
+            raise ValueError(f"unknown zone direction: {zdir!r}")
+        zcolor = str(getattr(z, "color", None) or default_color).strip() or default_color
+    else:
+        pts = np.asarray(z, dtype=np.float32).reshape(-1, 2)
+        if pts.shape[0] < 3:
+            raise ValueError("polygon needs >= 3 points")
+        pz = sv.PolygonZone(polygon=pts)
+        ad = None
+        ang = None
+        zid = default_id
+        zname = default_name
+        zdir = "all"
+        zcolor = default_color
+
+    pz.zone_id = zid
+    pz.zone_name = zname
+    pz.direction = zdir
+    pz.color = zcolor
+    meta = {"id": zid, "name": zname, "direction": zdir, "color": zcolor}
+    return pz, meta, ad, ang
+
+
 _DIRECTION_VECTORS: Dict[str, Tuple[float, float]] = {
     "down": (0.0, 1.0),
     "up": (0.0, -1.0),
@@ -180,25 +267,17 @@ class ZoneCounter:
         from trackers import CBIoUTracker
 
         self.zones: List[sv.PolygonZone] = []
+        self.zone_meta: List[dict] = []
         self._zone_lock = threading.RLock()
         self._zone_allowed_directions = []
         self._zone_flow_max_angle_deg = []
-        for z in zones:
-            if isinstance(z, dict):
-                pz = sv.PolygonZone(polygon=np.array(z["polygon"], dtype=np.float32))
-                ad = z.get("allowed_directions")
-                ang = z.get("flow_max_angle_deg")
-                if ad is not None:
-                    pz.allowed_directions = ad
-                if ang is not None:
-                    pz.flow_max_angle_deg = ang
-                self.zones.append(pz)
-                self._zone_allowed_directions.append(ad)
-                self._zone_flow_max_angle_deg.append(ang)
-            else:
-                self.zones.append(z)
-                self._zone_allowed_directions.append(getattr(z, "allowed_directions", None))
-                self._zone_flow_max_angle_deg.append(getattr(z, "flow_max_angle_deg", None))
+        zone_list = list(zones or [])
+        for idx, z in enumerate(zone_list):
+            pz, meta, ad, ang = _parse_zone_entry(z, idx, len(zone_list))
+            self.zones.append(pz)
+            self.zone_meta.append(meta)
+            self._zone_allowed_directions.append(ad)
+            self._zone_flow_max_angle_deg.append(ang)
         self.class_labels = class_labels or {}
         self.dedup_cooldown = float(dedup_cooldown_sec)
         self.dedup_r2 = float(dedup_radius_px) ** 2
@@ -252,6 +331,12 @@ class ZoneCounter:
         self.suppressed_cabin = 0
         self.suppressed_direction = 0
         self.total_by_class = defaultdict(int)
+        self.counts_by_direction: Dict[str, Dict[str, int]] = {
+            m["name"]: {"motor": 0, "mobil": 0, "truk": 0}
+            for m in self.zone_meta
+        }
+        self._counted_track_zone: Dict[int, int] = {}
+        self._single_count_per_track = self._compute_single_count_per_track()
         self.n_frames = 0
         self.class_hist = {}   # tid -> deque of (class_id, confidence)
         # counted_id_class[zi][tid] = label registered when this id first
@@ -420,6 +505,14 @@ class ZoneCounter:
         raw_dirs = getattr(zone, "allowed_directions", None) if zone is not None else None
         if raw_dirs is None and 0 <= zone_idx < len(self._zone_allowed_directions):
             raw_dirs = self._zone_allowed_directions[zone_idx]
+        if raw_dirs is None:
+            zdir = None
+            if 0 <= zone_idx < len(self.zone_meta):
+                zdir = self.zone_meta[zone_idx].get("direction")
+            elif zone is not None:
+                zdir = getattr(zone, "direction", None)
+            if zdir in ("up", "down", "left", "right"):
+                raw_dirs = [zdir]
         if raw_dirs is None:
             raw_dirs = self.allowed_directions
         angle = getattr(zone, "flow_max_angle_deg", None) if zone is not None else None
@@ -602,6 +695,22 @@ class ZoneCounter:
         ux, uy = dx / norm, dy / norm
         return max(ux * vx + uy * vy for vx, vy in target_dirs) >= cos_thr
 
+    def _compute_single_count_per_track(self) -> bool:
+        return (
+            any(m.get("direction", "all") != "all" for m in self.zone_meta)
+            or any(ad is not None for ad in self._zone_allowed_directions)
+        )
+
+    def get_counts_by_direction(self) -> Dict[str, Dict[str, int]]:
+        """Thread-safe snapshot of per-direction vehicle counts."""
+        with self._zone_lock:
+            return {k: dict(v) for k, v in self.counts_by_direction.items()}
+
+    def _zone_meta_for(self, zi: int) -> dict:
+        if 0 <= zi < len(self.zone_meta):
+            return self.zone_meta[zi]
+        return {"id": f"zone_{zi + 1}", "name": f"Zona {zi + 1}", "direction": "all", "color": LEGACY_DEFAULT_COLOR}
+
     def _reattribute(self, zi: int, tid: int, vote: int, conf: float,
                      cx: float, cy: float, now: float) -> Optional[dict]:
         """Shift an already-counted id's class bucket when its stabilized
@@ -627,8 +736,18 @@ class ZoneCounter:
         self.total_by_class[old_label] = max(0, self.total_by_class[old_label] - 1)
         self.total_by_class[new_label] += 1
         self.counted_id_class[zi][tid] = new_label
-        return {"zone": zi, "track_id": tid, "class_id": vote,
-                "class_name": new_label, "confidence": conf,
+        meta = self._zone_meta_for(zi)
+        zname = meta["name"]
+        db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
+        old_dkey = _dir_bucket_key(old_label)
+        new_dkey = _dir_bucket_key(new_label)
+        if old_dkey in db:
+            db[old_dkey] = max(0, db[old_dkey] - 1)
+        if new_dkey in db:
+            db[new_dkey] += 1
+        return {"zone": zi, "zone_id": meta["id"], "zone_name": zname,
+                "zone_direction": meta["direction"], "track_id": tid,
+                "class_id": vote, "class_name": new_label, "confidence": conf,
                 "cx": cx, "cy": cy, "t": now, "reattributed_from": old_label}
 
     @staticmethod
@@ -757,6 +876,14 @@ class ZoneCounter:
                 old_dim = max(old_box[2] - old_box[0], old_box[3] - old_box[1]) if old_box else 0.0
                 radius = max(self.ghost_radius_px, 0.65 * max(old_dim, new_dim))
             vx, vy = self._vel.get(old, (0.0, 0.0))
+            new_start = self._birth_centroid.get(tid)
+            new_last = self._last_centroid.get(tid)
+            if new_start is not None and new_last is not None:
+                ndx = new_last[0] - new_start[0]
+                ndy = new_last[1] - new_start[1]
+                if math.hypot(ndx, ndy) >= 8.0 and math.hypot(vx, vy) >= 1.0:
+                    if ndx * vx + ndy * vy < 0.0:
+                        continue
             px, py = ox + vx * gap, oy + vy * gap
             d2_last = (birth[0] - ox) ** 2 + (birth[1] - oy) ** 2
             d2_pred = (birth[0] - px) ** 2 + (birth[1] - py) ** 2
@@ -773,6 +900,7 @@ class ZoneCounter:
         label = self.counted_id_class[zi].pop(old, None)
         self._zone_ghost[zi].pop(old, None)   # consume: never claimed twice
         self._counted[zi].add(new)
+        self._counted_track_zone[new] = zi
         if label is not None:
             self.counted_id_class[zi][new] = label
             if label == self._label(self.CAR_CLS):
@@ -862,6 +990,7 @@ class ZoneCounter:
                 self._birth_centroid.pop(tid, None)
                 self._last_seen_frame.pop(tid, None)
                 self._last_centroid.pop(tid, None)
+                self._counted_track_zone.pop(tid, None)
                 for zi in range(len(self.zones)):
                     self._counted[zi].discard(tid)
                     self.counted_id_class[zi].pop(tid, None)
@@ -1019,19 +1148,32 @@ class ZoneCounter:
             # passing the same spot are real, not re-ID ghosts.
             trusted = (self._age[tid] >= self.STABLE_FRAMES
                        and conf >= self.STABLE_CONF)
+            claimed_zi = self._counted_track_zone.get(tid) if self._single_count_per_track else None
+            if claimed_zi is not None:
+                if 0 <= claimed_zi < len(contours):
+                    in_zone = (cv2.pointPolygonTest(contours[claimed_zi], pt, False) >= 0
+                               or cv2.pointPolygonTest(contours[claimed_zi], bottom_pt, False) >= 0)
+                    if tid in self.counted_id_class[claimed_zi] and in_zone:
+                        self._zone_ghost[claimed_zi][tid] = pt
+                        re = self._reattribute(claimed_zi, tid,
+                                               self._resolved_class(tid, cls),
+                                               conf, pt[0], pt[1], now)
+                        if re is not None:
+                            events.append(re)
+                        self._record_counted_track(
+                            claimed_zi, tid,
+                            self._class_group(self.counted_id_class[claimed_zi][tid]),
+                            bbox, now,
+                        )
+                continue
+
+            dir_rejected = False
+            matched = False
             for zi, contour in enumerate(contours):
                 in_zone = (cv2.pointPolygonTest(contour, pt, False) >= 0
                            or cv2.pointPolygonTest(contour, bottom_pt, False) >= 0)
                 if tid in self._counted[zi]:
-                    # Already counted here: re-vote the class while the id is
-                    # still active inside the zone. Pickup mid-zone flips
-                    # (truck -> car) re-attribute the count instead of being
-                    # lost; a one-frame flicker that votes back to the
-                    # registered class is a no-op.
                     if tid in self.counted_id_class[zi] and in_zone:
-                        # Refresh this id's ghost every frame it is counted and
-                        # inside: if it vanishes next frame (occlusion, RTSP
-                        # micro-stutter) its respawned id inherits the latch.
                         self._zone_ghost[zi][tid] = pt
                         re = self._reattribute(zi, tid,
                                                self._resolved_class(tid, cls),
@@ -1041,37 +1183,30 @@ class ZoneCounter:
                         self._record_counted_track(
                             zi, tid, self._class_group(self.counted_id_class[zi][tid]), bbox, now
                         )
+                    if self._single_count_per_track:
+                        matched = True
+                        break
                     continue
                 inside = in_zone
                 if not inside and not (prev is not None
                                        and _crosses_polygon(polys[zi], prev, pt)):
                     continue
-                # Inherit pre-occlusion displacement/flow anchor if a ghost matches.
+                # Inherit pre-occlusion displacement/flow anchor locally for this zone check.
                 ghost = self._match_ghost(zi, tid, live)
-                if ghost is not None and ghost in self._start:
-                    self._start[tid] = self._start[ghost]
+                sx, sy = self._start[ghost] if (ghost is not None and ghost in self._start) else self._start[tid]
                 # Filter 1: displacement gate — static FP (bush) never counts.
-                # Escape hatch: a vehicle stopped in a jam is real; after
-                # still_count_frames inside the zone with conf >= still_min_conf
-                # it counts regardless (city rush-hour / intersection queue case).
-                sx, sy = self._start[tid]
                 if (pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 < self.min_disp2:
                     still = self._zone_still.setdefault(tid, {})
                     still[zi] = still.get(zi, 0) + 1
                     if (still[zi] >= self.still_count_frames
                             and conf >= self.still_min_conf):
-                        still.pop(zi)  # reset so re-entry after exit doesn't skip
+                        still.pop(zi)
                     else:
                         continue
                 if not self._is_direction_allowed(pt[0] - sx, pt[1] - sy, zi):
-                    self.suppressed_direction += 1
+                    dir_rejected = True
                     continue
                 vote = self._resolved_class(tid, cls)
-                # Filter 3: a car inside a truck box is the truck cabin. A
-                # size-demoted truck (flags[i]) is exempt — it only reads as a
-                # car, so it must never be discarded as another truck's cabin.
-                # A car demoted to motor by the car_min_area sweep is still a
-                # cabin candidate when its box sits inside a truck box.
                 cabin_box = (vote == self.CAR_CLS
                              or (car_demoted is not None
                                  and bool(car_demoted[i])))
@@ -1083,45 +1218,61 @@ class ZoneCounter:
                         and self._inside_truck(dets.xyxy[i], other_trucks,
                                                self.cabin_iou,
                                                self.cabin_area_ratio)):
-                    self._counted[zi].add(tid)   # latch: never re-trigger
+                    self._counted[zi].add(tid)
+                    self._counted_track_zone[tid] = zi
                     self.suppressed_cabin += 1
+                    if self._single_count_per_track:
+                        matched = True
+                        break
                     continue
                 if not trusted and self._is_jitter_duplicate(zi, pt, now):
                     self._counted[zi].add(tid)
+                    self._counted_track_zone[tid] = zi
                     self.suppressed += 1
-                    # The jitter filter just aliased this id to the counted
-                    # vehicle at that spot, so retire that vehicle's ghost: the
-                    # handover is spent. A later id near the same spot is then
-                    # a genuinely different vehicle and counts normally.
                     for old in [o for o, (ox, oy) in self._zone_ghost[zi].items()
                                 if (ox - pt[0]) ** 2 + (oy - pt[1]) ** 2 <= self.dedup_r2]:
                         self._zone_ghost[zi].pop(old, None)
+                    if self._single_count_per_track:
+                        matched = True
+                        break
                     continue
-                # Ghost handover: a vehicle already counted in this zone that
-                # vanished (occlusion / RTSP micro-stutter) and respawned under
-                # a new tracker_id is the same vehicle — inherit its latch and
-                # class state instead of counting it a second time. Checked
-                # after the cabin and jitter filters so their counters, and the
-                # one-frame re-ID suppression they own, keep their meaning.
-                ghost = self._match_ghost(zi, tid, live)
                 if ghost is not None:
                     self._handover(zi, ghost, tid)
+                    if self._single_count_per_track:
+                        matched = True
+                        break
                     continue
                 group = self._class_group(vote)
                 dup_old = self._match_vanished_track(zi, tid, group, bbox, pt, live, now)
                 if dup_old is not None:
                     self._handover(zi, dup_old, tid, count_as_suppressed=True)
+                    if self._single_count_per_track:
+                        matched = True
+                        break
                     continue
                 self._counted[zi].add(tid)
+                self._counted_track_zone[tid] = zi
                 label = self._label(vote)
                 self.counted_id_class[zi][tid] = label
                 self._recent[zi].append((now, pt[0], pt[1]))
                 self._record_counted_track(zi, tid, group, bbox, now)
                 self.total += 1
                 self.total_by_class[label] += 1
-                events.append({"zone": zi, "track_id": tid, "class_id": vote,
-                               "class_name": label, "confidence": conf,
+                meta = self._zone_meta_for(zi)
+                zname = meta["name"]
+                dkey = _dir_bucket_key(label)
+                db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
+                if dkey in db:
+                    db[dkey] += 1
+                events.append({"zone": zi, "zone_id": meta["id"], "zone_name": zname,
+                               "zone_direction": meta["direction"], "track_id": tid,
+                               "class_id": vote, "class_name": label, "confidence": conf,
                                "cx": pt[0], "cy": pt[1], "t": now})
+                if self._single_count_per_track:
+                    matched = True
+                    break
+            if dir_rejected and not matched:
+                self.suppressed_direction += 1
         for tid in [t for t in self.class_hist if t not in live]:
             self._missing[tid] = self._missing.get(tid, 0) + 1
             if self._missing[tid] >= self.class_window:
@@ -1138,6 +1289,11 @@ class ZoneCounter:
             self.suppressed_cabin = 0
             self.suppressed_direction = 0
             self.total_by_class.clear()
+            self.counts_by_direction = {
+                m["name"]: {"motor": 0, "mobil": 0, "truk": 0}
+                for m in self.zone_meta
+            }
+            self._counted_track_zone.clear()
             self.class_hist.clear()
             self.trails.clear()
             self._prev.clear()
@@ -1172,7 +1328,11 @@ class ZoneCounter:
                        frame_height: int, zone_index: int = 0,
                        allowed_directions=None,
                        flow_max_angle_deg=None,
-                       preserve_zone_attrs: bool = False) -> None:
+                       preserve_zone_attrs: bool = False,
+                       zone_id: Optional[str] = None,
+                       zone_name: Optional[str] = None,
+                       direction: Optional[str] = None,
+                       color: Optional[str] = None) -> None:
         """Swap zone `zone_index` for a polygon drawn on the web dashboard.
 
         `normalized_points` are 0.0-1.0 ratios of the raw frame (the frontend
@@ -1188,6 +1348,7 @@ class ZoneCounter:
         with self._zone_lock:
             old_zone = self.zones[zone_index]
             idx = len(self.zones) + zone_index if zone_index < 0 else zone_index
+            old_meta = self._zone_meta_for(idx)
             new_zone = sv.PolygonZone(polygon=pixel_pts.astype(np.float32))
             if preserve_zone_attrs:
                 ad = getattr(old_zone, "allowed_directions", None)
@@ -1196,69 +1357,103 @@ class ZoneCounter:
                 ang = getattr(old_zone, "flow_max_angle_deg", None)
                 if ang is None and 0 <= idx < len(self._zone_flow_max_angle_deg):
                     ang = self._zone_flow_max_angle_deg[idx]
+                zid = zone_id or old_meta["id"]
+                zname = zone_name or old_meta["name"]
+                zdir = direction or old_meta["direction"]
+                zcolor = color or old_meta["color"]
             else:
                 ad = allowed_directions
                 ang = flow_max_angle_deg
+                zid = zone_id or old_meta["id"]
+                zname = zone_name or old_meta["name"]
+                zdir = direction or old_meta["direction"]
+                zcolor = color or old_meta["color"]
             if ad is not None:
                 _normalize_directions(ad)
                 new_zone.allowed_directions = ad
             if ang is not None:
                 new_zone.flow_max_angle_deg = ang
+            new_zone.zone_id = zid
+            new_zone.zone_name = zname
+            new_zone.direction = zdir
+            new_zone.color = zcolor
             self.zones[zone_index] = new_zone
+            if 0 <= idx < len(self.zone_meta):
+                self.zone_meta[idx] = {"id": zid, "name": zname, "direction": zdir, "color": zcolor}
+            self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
             if 0 <= idx < len(self._zone_allowed_directions):
                 self._zone_allowed_directions[idx] = ad
             if 0 <= idx < len(self._zone_flow_max_angle_deg):
                 self._zone_flow_max_angle_deg[idx] = ang
+            self._single_count_per_track = self._compute_single_count_per_track()
             self._refresh_zone_y_bounds()
             self._rebuild_zone_geometry_cache()
             self._rebuild_direction_cache()
             self._counted = [set() for _ in self.zones]
             self.counted_id_class = [dict() for _ in self.zones]
+            self._counted_track_zone.clear()
             self._recent = [deque() for _ in self.zones]
             self._zone_ghost = [dict() for _ in self.zones]
             self._recent_counted_tracks = [dict() for _ in self.zones]   # latches are gone
 
-    def set_zones(self, zones: List[Union[sv.PolygonZone, dict]]) -> None:
+    def set_zones(self, zones: List[Union[sv.PolygonZone, dict, list]]) -> None:
         """Replace all zone polygons in place while preserving counts and active tracks."""
         new_zones: List[sv.PolygonZone] = []
+        new_meta: List[dict] = []
         new_ads = []
         new_angs = []
-        for z in zones:
-            if isinstance(z, dict):
-                pts = np.asarray(z["polygon"], dtype=np.float32).reshape(-1, 2)
-                if pts.shape[0] < 3:
-                    raise ValueError("polygon needs >= 3 points")
-                pz = sv.PolygonZone(polygon=pts)
-                ad = z.get("allowed_directions")
-                ang = z.get("flow_max_angle_deg")
-                if ad is not None:
-                    _normalize_directions(ad)
-                    pz.allowed_directions = ad
-                if ang is not None:
-                    pz.flow_max_angle_deg = ang
-                new_zones.append(pz)
-                new_ads.append(ad)
-                new_angs.append(ang)
-            else:
-                pts = np.asarray(z.polygon, dtype=np.float32).reshape(-1, 2)
-                if pts.shape[0] < 3:
-                    raise ValueError("polygon needs >= 3 points")
-                ad = getattr(z, "allowed_directions", None)
-                ang = getattr(z, "flow_max_angle_deg", None)
-                if ad is not None:
-                    _normalize_directions(ad)
-                new_zones.append(z)
-                new_ads.append(ad)
-                new_angs.append(ang)
+        zone_list = list(zones or [])
+        for idx, z in enumerate(zone_list):
+            pz, meta, ad, ang = _parse_zone_entry(z, idx, len(zone_list))
+            new_zones.append(pz)
+            new_meta.append(meta)
+            new_ads.append(ad)
+            new_angs.append(ang)
         with self._zone_lock:
             self.zones = new_zones
+            self.zone_meta = new_meta
             self._zone_allowed_directions = new_ads
             self._zone_flow_max_angle_deg = new_angs
+            for meta in new_meta:
+                self.counts_by_direction.setdefault(meta["name"], {"motor": 0, "mobil": 0, "truk": 0})
+            self._single_count_per_track = self._compute_single_count_per_track()
             self._refresh_zone_y_bounds()
             self._rebuild_zone_geometry_cache()
             self._rebuild_direction_cache()
             self._counted = [set() for _ in self.zones]
             self.counted_id_class = [dict() for _ in self.zones]
+            self._counted_track_zone.clear()
             self._recent = [deque() for _ in self.zones]
             self._zone_ghost = [dict() for _ in self.zones]
             self._recent_counted_tracks = [dict() for _ in self.zones]
+
+    def draw_zones(self, frame: np.ndarray) -> np.ndarray:
+        """Draw each polygon in its configured color with a readable name badge."""
+        with self._zone_lock:
+            zones_copy = list(self.zones)
+            meta_copy = [dict(m) for m in self.zone_meta]
+        h, w = frame.shape[:2]
+        for zi, zone in enumerate(zones_copy):
+            meta = meta_copy[zi] if zi < len(meta_copy) else {}
+            bgr = _hex_to_bgr(meta.get("color") or getattr(zone, "color", None))
+            pts = np.asarray(zone.polygon, dtype=np.int32).reshape(-1, 2)
+            if len(pts) >= 3:
+                cv2.polylines(frame, [pts.reshape(-1, 1, 2)], True, bgr, 2, cv2.LINE_AA)
+            for p in pts:
+                cv2.circle(frame, (int(p[0]), int(p[1])), 5, bgr, -1)
+            label = str(meta.get("name") or getattr(zone, "zone_name", "") or "").strip()
+            if label and len(pts) > 0:
+                min_x = max(4, min(w - 20, int(np.min(pts[:, 0]))))
+                min_y = max(24, min(h - 6, int(np.min(pts[:, 1])) + 22))
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                scale = 0.55
+                (tw, th), _ = cv2.getTextSize(label, font, scale, 1)
+                x1 = min_x
+                y1 = max(2, min_y - th - 8)
+                x2 = min(w - 2, x1 + tw + 14)
+                y2 = min(h - 2, y1 + th + 10)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (20, 20, 20), -1)
+                cv2.rectangle(frame, (x1, y1), (x1 + 4, y2), bgr, -1)
+                cv2.putText(frame, label, (x1 + 8, y2 - 5),
+                            font, scale, (255, 255, 255), 1, cv2.LINE_AA)
+        return frame

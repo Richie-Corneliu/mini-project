@@ -17,6 +17,7 @@ its target rate."""
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import shutil
 import signal
@@ -46,15 +47,22 @@ from src.ui.renderer import Renderer, ZoneEditor
 from src.utils import stats_store as _stats_mod
 from src.utils.logger import AuditLogger, get_logger, setup_logging
 from src.utils.stats_store import StatsStore, fold_slot_counts, seed_counter
-from src.utils.zone_store import persist_zone
+from src.utils.zone_store import (normalize_zones, persist_zone,
+                                   save_zones as persist_zones_list)
 
 log = get_logger(__name__)
 
 
 def build_zones(zone_cfgs):
+    normalized = normalize_zones(zone_cfgs, allow_empty=True)
     zones = []
-    for zc in zone_cfgs:
-        z = sv.PolygonZone(polygon=np.array(zc["polygon"], dtype=np.float32))
+    for zc in normalized:
+        pts = zc.get("points") if zc.get("points") is not None else zc.get("polygon")
+        z = sv.PolygonZone(polygon=np.array(pts, dtype=np.float32))
+        z.zone_id = zc["id"]
+        z.zone_name = zc["name"]
+        z.direction = zc["direction"]
+        z.color = zc["color"]
         if "allowed_directions" in zc:
             z.allowed_directions = zc["allowed_directions"]
         if "flow_max_angle_deg" in zc:
@@ -66,11 +74,19 @@ def build_zones(zone_cfgs):
 def save_zones(config_path, zones, zone_cfgs):
     with open(config_path, "r", encoding="utf-8") as f:
         c = yaml.safe_load(f)
-    c["zones"] = [
-        {"name": zc.get("name", "zone"),
-         "polygon": [[int(p[0]), int(p[1])] for p in z.polygon]}
-        for z, zc in zip(zones, zone_cfgs)
-    ]
+    out = []
+    for idx, z in enumerate(zones):
+        zc = zone_cfgs[idx] if idx < len(zone_cfgs) and isinstance(zone_cfgs[idx], dict) else {}
+        poly = [[int(p[0]), int(p[1])] for p in z.polygon]
+        out.append({
+            "id": zc.get("id") or getattr(z, "zone_id", None) or f"zone_{idx + 1}",
+            "name": zc.get("name") or getattr(z, "zone_name", None) or "Utama",
+            "direction": zc.get("direction") or getattr(z, "direction", None) or "all",
+            "color": zc.get("color") or getattr(z, "color", None) or "#eab308",
+            "points": poly,
+            "polygon": [list(p) for p in poly],
+        })
+    c["zones"] = out
     with open(config_path, "w", encoding="utf-8") as f:
         yaml.safe_dump(c, f, allow_unicode=True, sort_keys=False)
 
@@ -86,8 +102,9 @@ def _seed_api_from_stats(stats):
             "motor": node["counts"]["motor"],
             "mobil": node["counts"]["mobil"],
             "truk": node["counts"]["truk"],
+            "by_direction": dict(node.get("by_direction", {})),
             "hourly_counts": node["hourly_counts"],
-            "slot_counts": node.get("slot_counts", {}),
+            "slot_counts": copy.deepcopy(node.get("slot_counts", {})),
             "session_starts": node.get("session_starts", []),
         })
 
@@ -167,21 +184,30 @@ def _build_pipeline(cfg, zones, source, debug):
 
 
 def _polygon_signature(zones_cfg):
-    """Canonical tuple of polygon vertices and flow rules across zones."""
+    """Canonical tuple of polygon vertices, zone metadata, and flow rules across zones."""
     sig = []
     for z in zones_cfg or []:
         if hasattr(z, "polygon"):
             pts = np.asarray(z.polygon, dtype=float).reshape(-1, 2).tolist()
             ad_raw = getattr(z, "allowed_directions", None)
             ang_raw = getattr(z, "flow_max_angle_deg", None)
+            meta_sig = (
+                getattr(z, "zone_id", None),
+                getattr(z, "zone_name", None),
+                getattr(z, "direction", None),
+                getattr(z, "color", None),
+            )
         elif isinstance(z, dict):
-            pts = [[float(p[0]), float(p[1])] for p in (z.get("polygon") or [])]
+            raw_pts = z.get("points") if z.get("points") is not None else z.get("polygon")
+            pts = [[float(p[0]), float(p[1])] for p in (raw_pts or [])]
             ad_raw = z.get("allowed_directions")
             ang_raw = z.get("flow_max_angle_deg")
+            meta_sig = (z.get("id"), z.get("name"), z.get("direction"), z.get("color"))
         else:
             pts = [[float(p[0]), float(p[1])] for p in z]
             ad_raw = None
             ang_raw = None
+            meta_sig = (None, None, None, None)
         ad_sig = (
             tuple(
                 tuple(float(v) for v in d) if isinstance(d, (list, tuple)) else str(d)
@@ -190,7 +216,7 @@ def _polygon_signature(zones_cfg):
             if ad_raw is not None else None
         )
         ang_sig = None if ang_raw is None else float(ang_raw)
-        sig.append((tuple((round(x, 3), round(y, 3)) for x, y in pts), ad_sig, ang_sig))
+        sig.append((tuple((round(x, 3), round(y, 3)) for x, y in pts), meta_sig, ad_sig, ang_sig))
     return tuple(sig)
 
 
@@ -273,18 +299,28 @@ class ConfigHotReloader:
             if len(zone_list) == len(counter.zones) == 1:
                 z0 = zone_list[0]
                 if isinstance(z0, dict):
-                    pts0 = z0["polygon"]
+                    pts0 = z0.get("points") if z0.get("points") is not None else z0["polygon"]
                     ad0 = z0.get("allowed_directions")
                     ang0 = z0.get("flow_max_angle_deg")
+                    zid0 = z0.get("id")
+                    zname0 = z0.get("name")
+                    zdir0 = z0.get("direction")
+                    zcolor0 = z0.get("color")
                 else:
                     pts0 = z0.polygon
                     ad0 = getattr(z0, "allowed_directions", None)
                     ang0 = getattr(z0, "flow_max_angle_deg", None)
+                    zid0 = getattr(z0, "zone_id", None)
+                    zname0 = getattr(z0, "zone_name", None)
+                    zdir0 = getattr(z0, "direction", None)
+                    zcolor0 = getattr(z0, "color", None)
                 fw = int(frame_width or 1)
                 fh = int(frame_height or 1)
                 counter.update_polygon(
                     pts0, fw, fh, zone_index=0,
                     allowed_directions=ad0, flow_max_angle_deg=ang0,
+                    zone_id=zid0, zone_name=zname0,
+                    direction=zdir0, color=zcolor0,
                 )
             else:
                 counter.set_zones(zone_list)
@@ -722,7 +758,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
     peak_occupancy = 0
     saved_node = stats.node(node_id) if stats else None
     hourly_counts = dict(saved_node["hourly_counts"]) if saved_node else {}
-    slot_counts = dict(saved_node["slot_counts"]) if saved_node else {}
+    slot_counts = copy.deepcopy(saved_node["slot_counts"]) if saved_node else {}
     session_starts = list(saved_node["session_starts"]) if saved_node else []
     start_hhmm = _stats_mod.hhmm_wib()
     if start_hhmm not in session_starts:
@@ -731,6 +767,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
         stats.record(
             node_id, counter, hourly_counts,
             slot_counts=slot_counts, session_starts=session_starts,
+            by_direction=counter.get_counts_by_direction(),
         )
     writer = None          # per-node video writer, open while recording
     overlay_active = False
@@ -763,6 +800,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                     "motor": 0,
                     "mobil": 0,
                     "truk": 0,
+                    "by_direction": {},
                     "hourly_counts": {},
                     "slot_counts": {},
                     "session_starts": list(session_starts),
@@ -794,32 +832,61 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             if not command.get("applied"):
                 try:
                     frame_h, frame_w = frame.shape[:2]
-                    pixel_pts = [[int(x * frame_w), int(y * frame_h)]
-                                 for x, y in command["points"]]
-                    if hot_reloader is not None:
-                        hot_reloader.apply_node_zones(
-                            node_id,
-                            command["points"],
-                            frame_width=frame_w,
-                            frame_height=frame_h,
-                        )
+                    nodes_file = hot_reloader.nodes_path if hot_reloader is not None else None
+                    if "zones" in command:
+                        scaled_zones = []
+                        for z in command["zones"]:
+                            zc = dict(z)
+                            pts = zc.get("points") if zc.get("points") is not None else zc.get("polygon") or []
+                            if pts and all(0.0 <= float(p[0]) <= 1.0 and 0.0 <= float(p[1]) <= 1.0 for p in pts):
+                                px = [[int(round(float(p[0]) * frame_w)), int(round(float(p[1]) * frame_h))] for p in pts]
+                            else:
+                                px = [[int(round(float(p[0]))), int(round(float(p[1])))] for p in pts]
+                            zc["points"] = px
+                            zc["polygon"] = [list(p) for p in px]
+                            scaled_zones.append(zc)
+                        if hot_reloader is not None:
+                            hot_reloader.apply_node_zones(
+                                node_id, scaled_zones,
+                                frame_width=frame_w, frame_height=frame_h,
+                            )
+                        else:
+                            counter.set_zones(scaled_zones)
+                            if renderer is not None:
+                                renderer.update_zones(counter.zones)
+                            if det_overrides is not None:
+                                det_overrides["polygons"] = list(counter.zones)
+                            det.configure_perspective_from_polygons(counter.zones)
+                        persist_zones_list(node_id, scaled_zones, path=nodes_file)
+                        log.info("Node %s zones updated + saved: %d zone(s) on frame %dx%d",
+                                 node_id, len(scaled_zones), frame_w, frame_h)
                     else:
-                        counter.update_polygon(
-                            command["points"], frame_w, frame_h,
-                            preserve_zone_attrs=True,
+                        pixel_pts = [[int(x * frame_w), int(y * frame_h)]
+                                     for x, y in command["points"]]
+                        if hot_reloader is not None:
+                            hot_reloader.apply_node_zones(
+                                node_id,
+                                command["points"],
+                                frame_width=frame_w,
+                                frame_height=frame_h,
+                            )
+                        else:
+                            counter.update_polygon(
+                                command["points"], frame_w, frame_h,
+                                preserve_zone_attrs=True,
+                            )
+                            if renderer is not None:
+                                renderer.update_zones(counter.zones)
+                            if det_overrides is not None:
+                                det_overrides["polygons"] = list(counter.zones)
+                            det.configure_perspective_from_polygons(counter.zones)
+                        persist_zone(
+                            node_id,
+                            pixel_pts,
+                            path=nodes_file,
                         )
-                        if renderer is not None:
-                            renderer.update_zones(counter.zones)
-                        if det_overrides is not None:
-                            det_overrides["polygons"] = list(counter.zones)
-                        det.configure_perspective_from_polygons(counter.zones)
-                    persist_zone(
-                        node_id,
-                        pixel_pts,
-                        path=hot_reloader.nodes_path if hot_reloader is not None else None,
-                    )
-                    log.info("Node %s zone updated + saved: %d pts on frame %dx%d",
-                             node_id, len(command["points"]), frame_w, frame_h)
+                        log.info("Node %s zone updated + saved: %d pts on frame %dx%d",
+                                 node_id, len(command["points"]), frame_w, frame_h)
                 except (KeyError, TypeError, ValueError) as e:
                     log.warning("Node %s rejected update_zone (%s)", node_id, e)
             command = None
@@ -891,6 +958,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             stats.record(
                 node_id, counter, hourly_counts,
                 slot_counts=slot_counts, session_starts=session_starts,
+                by_direction=counter.get_counts_by_direction(),
             )
             stats.maybe_save()
 
@@ -942,12 +1010,13 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                 "motor": totals.get("motor", 0),
                 "mobil": totals.get("mobil", 0),
                 "truk": totals.get("truk/bus", 0),
+                "by_direction": counter.get_counts_by_direction(),
                 "occupancy": current_occupancy,
                 "fps": counter.n_frames / max(time.monotonic() - t_start, 1e-6),
                 "start_time": start_time,
                 "peak_occupancy": peak_occupancy,
                 "hourly_counts": {h: dict(b) for h, b in hourly_counts.items()},
-                "slot_counts": {s: dict(b) for s, b in slot_counts.items()},
+                "slot_counts": copy.deepcopy(slot_counts),
                 "session_starts": list(session_starts),
             })
 

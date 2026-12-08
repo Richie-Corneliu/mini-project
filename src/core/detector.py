@@ -65,7 +65,8 @@ def _extract_polygon_y_bounds(polygons: Optional[Sequence]) -> Tuple[Optional[fl
     ys = []
     for item in items:
         pts = item.polygon if hasattr(item, "polygon") else (
-            item.get("polygon") if isinstance(item, dict) else item
+            (item.get("points") if item.get("points") is not None else item.get("polygon"))
+            if isinstance(item, dict) else item
         )
         if pts is None:
             continue

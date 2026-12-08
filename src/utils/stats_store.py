@@ -83,10 +83,31 @@ def format_slot_interval(slot_hhmm: str, session_starts=None) -> str:
 
 def blank_node() -> dict:
     return {"total": 0, "counts": {"motor": 0, "mobil": 0, "truk": 0},
+            "by_direction": {},
             "hourly_counts": {}, "slot_counts": {}, "session_starts": []}
 
 
-def _clean_bucket(bucket, with_total: bool = False) -> Optional[dict]:
+def _clean_by_direction(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for raw_name, bucket in raw.items():
+        name = str(raw_name).strip()
+        if not name or not isinstance(bucket, dict):
+            continue
+        clean = {}
+        for _, key in LABEL_KEYS:
+            raw_val = bucket.get(key, bucket.get("truk/bus", 0) if key == "truk" else 0)
+            try:
+                clean[key] = max(0, int(raw_val))
+            except (TypeError, ValueError):
+                clean[key] = 0
+        out[name] = clean
+    return out
+
+
+def _clean_bucket(bucket, with_total: bool = False,
+                  include_by_direction: bool = False) -> Optional[dict]:
     if not isinstance(bucket, dict):
         return None
     clean = {}
@@ -102,6 +123,10 @@ def _clean_bucket(bucket, with_total: bool = False) -> Optional[dict]:
         except (TypeError, ValueError):
             explicit = 0
         clean["total"] = max(explicit, sum(clean.values()))
+    if include_by_direction:
+        clean_bd = _clean_by_direction(bucket.get("by_direction"))
+        if clean_bd:
+            clean["by_direction"] = clean_bd
     return clean
 
 
@@ -139,9 +164,20 @@ def normalize_node(raw) -> dict:
     slots = raw.get("slot_counts")
     if isinstance(slots, dict):
         for slot, bucket in slots.items():
-            clean = _clean_bucket(bucket, with_total=True)
+            clean = _clean_bucket(bucket, with_total=True, include_by_direction=True)
             if clean is not None:
                 node["slot_counts"][str(slot)] = clean
+    by_dir = _clean_by_direction(raw.get("by_direction"))
+    if not by_dir and node["slot_counts"]:
+        agg = {}
+        for sb in node["slot_counts"].values():
+            for dname, db in (sb.get("by_direction") or {}).items():
+                dst = agg.setdefault(dname, {"motor": 0, "mobil": 0, "truk": 0})
+                dst["motor"] += db["motor"]
+                dst["mobil"] += db["mobil"]
+                dst["truk"] += db["truk"]
+        by_dir = agg
+    node["by_direction"] = by_dir
     node["session_starts"] = _normalize_session_starts(raw.get("session_starts"))
     return node
 
@@ -150,6 +186,13 @@ def counter_counts(counter) -> dict:
     """Live ZoneCounter per-class totals in the stored schema."""
     totals = counter.total_by_class
     return {key: int(totals.get(label, 0)) for label, key in LABEL_KEYS}
+
+
+def counter_by_direction(counter) -> dict:
+    """Live ZoneCounter per-direction totals in the stored schema."""
+    getter = getattr(counter, "get_counts_by_direction", None)
+    raw = getter() if callable(getter) else getattr(counter, "counts_by_direction", None)
+    return _clean_by_direction(raw)
 
 
 def seed_counter(counter, node) -> None:
@@ -166,6 +209,14 @@ def seed_counter(counter, node) -> None:
         if n:
             counter.total_by_class[label] = n
     counter.total = max(node["total"], sum(node["counts"].values()))
+    if hasattr(counter, "counts_by_direction") and node.get("by_direction"):
+        for dname, db in node["by_direction"].items():
+            dst = counter.counts_by_direction.setdefault(
+                dname, {"motor": 0, "mobil": 0, "truk": 0}
+            )
+            dst["motor"] = int(db.get("motor", 0))
+            dst["mobil"] = int(db.get("mobil", 0))
+            dst["truk"] = int(db.get("truk", 0))
 
 
 def _apply_event_bucket(bucket: dict, ev: dict) -> None:
@@ -212,6 +263,11 @@ def fold_slot_counts(slot_counts: dict, hourly_counts: Optional[dict],
         _apply_event_bucket(sb, ev)
         if hb is not None:
             _apply_event_bucket(hb, ev)
+        dname = str(ev.get("zone_name") or ev.get("direction") or "").strip()
+        if dname:
+            bd = sb.setdefault("by_direction", {})
+            db = bd.setdefault(dname, {"motor": 0, "mobil": 0, "truk": 0})
+            _apply_event_bucket(db, ev)
     sb["total"] = sb["motor"] + sb["mobil"] + sb["truk"]
 
 
@@ -308,8 +364,9 @@ class StatsStore:
                     nid: {
                         "total": n["total"],
                         "counts": dict(n["counts"]),
+                        "by_direction": {d: dict(b) for d, b in n.get("by_direction", {}).items()},
                         "hourly_counts": {h: dict(b) for h, b in n["hourly_counts"].items()},
-                        "slot_counts": {s: dict(b) for s, b in n.get("slot_counts", {}).items()},
+                        "slot_counts": copy.deepcopy(n.get("slot_counts", {})),
                         "session_starts": list(n.get("session_starts", [])),
                     }
                     for nid, n in self.state["nodes"].items()
@@ -362,9 +419,19 @@ class StatsStore:
                 node["hourly_counts"] = kept
                 slots = node.get("slot_counts")
                 if isinstance(slots, dict) and slots:
-                    node["slot_counts"] = {
+                    kept_slots = {
                         str(s): b for s, b in slots.items() if str(s)[:2] in kept
                     }
+                    node["slot_counts"] = kept_slots
+                    agg_dir = {}
+                    for sb in kept_slots.values():
+                        for dname, db in (sb.get("by_direction") or {}).items():
+                            dst = agg_dir.setdefault(dname, {"motor": 0, "mobil": 0, "truk": 0})
+                            dst["motor"] += int(db.get("motor", 0))
+                            dst["mobil"] += int(db.get("mobil", 0))
+                            dst["truk"] += int(db.get("truk", 0))
+                    if agg_dir or node.get("by_direction"):
+                        node["by_direction"] = agg_dir
                 recomputed = {
                     key: sum(int(b.get(key, 0)) for b in kept.values())
                     for _, key in LABEL_KEYS
@@ -380,37 +447,50 @@ class StatsStore:
         with self._lock:
             return normalize_node(self.state["nodes"].get(node_id))
 
-    def record(self, node_id, counter, hourly_counts,
-               slot_counts=None, session_starts=None) -> bool:
+    def record(self, node_id, counter, hourly_counts=None,
+               slot_counts=None, session_starts=None, by_direction=None) -> bool:
         """Copy the live counter into the in-memory snapshot (no disk I/O)."""
         counts = counter_counts(counter)
-        hourly = {
-            str(h): clean
-            for h, b in hourly_counts.items()
-            if (clean := _clean_bucket(b, with_total=False)) is not None
-        }
+        hourly = None
+        if hourly_counts is not None:
+            hourly = {
+                str(h): clean
+                for h, b in hourly_counts.items()
+                if (clean := _clean_bucket(b, with_total=False)) is not None
+            }
         slots = None
         if slot_counts is not None:
             slots = {
                 str(s): clean
                 for s, b in slot_counts.items()
-                if (clean := _clean_bucket(b, with_total=True)) is not None
+                if (clean := _clean_bucket(b, with_total=True, include_by_direction=True)) is not None
             }
         starts = None
         if session_starts is not None:
             starts = _normalize_session_starts(session_starts)
+        explicit_by_dir = _clean_by_direction(by_direction) if by_direction is not None else None
+        inferred_by_dir = counter_by_direction(counter) if by_direction is None else None
         total = int(counter.total)
         with self._lock:
             node = self.state["nodes"].setdefault(node_id, blank_node())
+            target_hourly = node.get("hourly_counts", {}) if hourly is None else hourly
             target_slots = node.get("slot_counts", {}) if slots is None else slots
             target_starts = node.get("session_starts", []) if starts is None else starts
-            if (node["total"], node["counts"], node["hourly_counts"],
-                    node.get("slot_counts", {}), node.get("session_starts", [])) \
-                    == (total, counts, hourly, target_slots, target_starts):
+            if explicit_by_dir is not None:
+                target_by_dir = explicit_by_dir
+            elif inferred_by_dir or hasattr(counter, "counts_by_direction"):
+                target_by_dir = inferred_by_dir
+            else:
+                target_by_dir = node.get("by_direction", {})
+            if (node["total"], node["counts"], node.get("by_direction", {}),
+                    node["hourly_counts"], node.get("slot_counts", {}),
+                    node.get("session_starts", [])) \
+                    == (total, counts, target_by_dir, target_hourly, target_slots, target_starts):
                 return False
             node["total"] = total
             node["counts"] = counts
-            node["hourly_counts"] = hourly
+            node["by_direction"] = target_by_dir
+            node["hourly_counts"] = target_hourly
             node["slot_counts"] = target_slots
             node["session_starts"] = target_starts
             self._dirty = True

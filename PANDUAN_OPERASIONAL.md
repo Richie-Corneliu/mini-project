@@ -75,7 +75,24 @@ Status **`RECONNECTING`** berarti aliran gambar dari kamera CCTV simpang tersebu
 
 ---
 
-## 6. Opsional: Menjalankan Otomatis Saat PC Menyala
+## 6. Alat Validasi / Manual Counting
+
+Panel kontrol **`Smart ATCS`** juga menyediakan alat hitung manual (**`Manual Counting`**) untuk membandingkan hitungan petugas dengan deteksi AI secara langsung:
+
+1. Pada seksi **Alat Validasi / Manual Counting**, pilih simpang yang ingin divalidasi dari daftar dropdown (contoh: `node_01 - Simpang Omnia`).
+2. Klik tombol kuning **`Manual Counting`** untuk membuka jendela hitung manual (dapat dijalankan baik saat server `RUNNING` maupun `OFF` dalam mode *standalone*).
+3. Kontrol di dalam jendela **Manual Counter**:
+   - Tambah hitungan: tekan **`q`** (Motor), **`w`** (Mobil), **`l`** (Bis/Truk), atau klik tombol **`+`** / **`-`** pada kartu kelas kendaraan.
+   - Kurangi hitungan: tekan **`Shift + q/w/l`**.
+   - Mulai / hentikan sesi hitung berdurasi: tekan **`SPACE`**.
+   - Simpan laporan akurasi ke folder `logs/benchmarks/`: tekan **`S`**.
+   - Reset hitungan: tekan **`R`**, ganti simpang: tekan **`N`**.
+   - Tutup jendela: tekan **`ESC`** atau tombol **`X`** (otomatis menyimpan laporan jika sudah ada hitungan).
+4. Selama jendela **Manual Counting** terbuka, tombol akan bertuliskan **`Sedang Berjalan`** agar tidak terbuka ganda, dan otomatis kembali aktif setelah jendela ditutup.
+
+---
+
+## 7. Opsional: Menjalankan Otomatis Saat PC Menyala
 
 Jika PC Server kantor diinginkan langsung menjalankan Smart ATCS secara otomatis setiap kali Windows login (berjalan di latar belakang):
 

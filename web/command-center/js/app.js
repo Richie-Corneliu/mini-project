@@ -103,9 +103,22 @@ const el = {
   toggleRecordBtn: byId("toggle-record-btn"),
   drawZoneBtn: byId("draw-zone-btn"),
   saveZoneBtn: byId("save-zone-btn"),
+  zoneEditorPanel: byId("zone-editor-panel"),
+  zeCanvasHint: byId("ze-canvas-hint"),
+  zeAddBtn: byId("ze-add-btn"),
+  zeZoneList: byId("ze-zone-list"),
+  zeNameInput: byId("ze-name-input"),
+  zeDirSelect: byId("ze-dir-select"),
+  zeSwatches: byId("ze-swatches"),
+  zeUndoBtn: byId("ze-undo-btn"),
+  zeRedrawBtn: byId("ze-redraw-btn"),
   controlStatus: byId("control-status"),
   exportCsvBtn: byId("btn-export-csv"),
   sumTotal: byId("sum-total"),
+
+  dirSummaryCard: byId("dir-summary-card"),
+  dirSummaryCount: byId("dir-summary-count"),
+  dirSummaryList: byId("dir-summary-list"),
 
   countMotor: byId("count-motor"),
   countMobil: byId("count-mobil"),
@@ -126,6 +139,7 @@ const el = {
   chartSub: byId("chart-sub"),
   chart: byId("chart"),
   chartAxis: byId("chart-axis"),
+  slotDirSelect: byId("slot-dir-select"),
   slotHourSelect: byId("slot-hour-select"),
   slotDetailBody: byId("slot-detail-body"),
   slotDetailFoot: byId("slot-detail-foot"),
@@ -203,6 +217,8 @@ const pickMode = {
 let todayWibDate = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 let selectedDate = null;
 let selectedHour = null;
+let selectedDirection = "";
+let slotDirOptionsKey = "";
 let historyDates = new Set();
 const historicalNodes = new Map();
 let calViewYear = Number(todayWibDate.slice(0, 4)) || new Date().getFullYear();
@@ -669,16 +685,187 @@ async function sendControl(action) {
 el.resetCounterBtn.addEventListener("click", () => sendControl("reset"));
 el.toggleRecordBtn.addEventListener("click", () => sendControl("record"));
 
-const ZONE_COLORS = { line: "#38BDF8", fill: "rgba(56, 189, 248, 0.18)" };
+const ZONE_SWATCHES = ["#22c55e", "#38bdf8", "#eab308", "#f97316", "#a855f7", "#f43f5e"];
+const DIR_SHORT_LABELS = {
+  all: "Semua Arah",
+  down: "Bawah",
+  up: "Atas",
+  left: "Kiri",
+  right: "Kanan",
+};
 
 const zoneDraw = {
   active: false,
-  points: [],
+  zones: [],
+  activeIndex: 0,
+  dragPointIndex: -1,
+  suppressNextClick: false,
   raf: null,
 };
 
 function zoneCanvas() {
   return document.getElementById("zone-canvas");
+}
+
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || "").trim().replace("#", "");
+  const full = clean.length === 3
+    ? clean.split("").map((c) => c + c).join("")
+    : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) {
+    return "rgba(56, 189, 248, " + alpha + ")";
+  }
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
+}
+
+function frameDimsForNode(node) {
+  const nw = el.feed && (el.feed.naturalWidth || el.feed.videoWidth);
+  const nh = el.feed && (el.feed.naturalHeight || el.feed.videoHeight);
+  let fw = nw > 0 ? nw : 1280;
+  let fh = nh > 0 ? nh : 720;
+  if ((!nw || !nh) && node && Array.isArray(node.zones)) {
+    let maxX = 0;
+    let maxY = 0;
+    node.zones.forEach((z) => {
+      const pts = (z && (z.points || z.polygon)) || [];
+      pts.forEach((p) => {
+        if (Array.isArray(p) && p.length >= 2) {
+          maxX = Math.max(maxX, Number(p[0]) || 0);
+          maxY = Math.max(maxY, Number(p[1]) || 0);
+        }
+      });
+    });
+    if (maxX > fw) fw = Math.ceil(maxX);
+    if (maxY > fh) fh = Math.ceil(maxY);
+  }
+  return { fw, fh };
+}
+
+function nodeZonesToDraft(node) {
+  const { fw, fh } = frameDimsForNode(node);
+  const rawList = (node && Array.isArray(node.zones)) ? node.zones : [];
+  if (!rawList.length) {
+    return [{
+      id: "zone_1",
+      name: "Utama",
+      direction: "all",
+      color: ZONE_SWATCHES[2],
+      points: [],
+    }];
+  }
+  return rawList.map((z, idx) => {
+    if (Array.isArray(z)) {
+      const pts = z.map((p) => [
+        Math.max(0, Math.min(1, Number(p[0]) > 1 ? Number(p[0]) / fw : Number(p[0]))),
+        Math.max(0, Math.min(1, Number(p[1]) > 1 ? Number(p[1]) / fh : Number(p[1]))),
+      ]);
+      return {
+        id: "zone_" + (idx + 1),
+        name: rawList.length === 1 ? "Utama" : "Zona " + (idx + 1),
+        direction: "all",
+        color: ZONE_SWATCHES[idx % ZONE_SWATCHES.length],
+        points: pts,
+      };
+    }
+    const rawPts = (z && (z.points || z.polygon)) || [];
+    const isNorm = rawPts.length > 0 && rawPts.every((p) =>
+      Number(p[0]) >= 0 && Number(p[0]) <= 1 && Number(p[1]) >= 0 && Number(p[1]) <= 1
+    );
+    const pts = rawPts.map((p) => [
+      Math.max(0, Math.min(1, isNorm ? Number(p[0]) : (Number(p[0]) / fw))),
+      Math.max(0, Math.min(1, isNorm ? Number(p[1]) : (Number(p[1]) / fh))),
+    ]);
+    return {
+      id: (z && z.id) ? String(z.id) : ("zone_" + (idx + 1)),
+      name: (z && z.name) ? String(z.name) : (rawList.length === 1 ? "Utama" : "Zona " + (idx + 1)),
+      direction: (z && z.direction) ? String(z.direction) : "all",
+      color: (z && z.color) ? String(z.color).toLowerCase() : ZONE_SWATCHES[idx % ZONE_SWATCHES.length],
+      points: pts,
+    };
+  });
+}
+
+function activeDraftZone() {
+  if (!zoneDraw.zones.length) return null;
+  if (zoneDraw.activeIndex < 0 || zoneDraw.activeIndex >= zoneDraw.zones.length) {
+    zoneDraw.activeIndex = 0;
+  }
+  return zoneDraw.zones[zoneDraw.activeIndex];
+}
+
+function nextDraftZoneId() {
+  const used = new Set(zoneDraw.zones.map((z) => z.id));
+  let idx = 1;
+  while (used.has("zone_" + idx)) idx += 1;
+  return "zone_" + idx;
+}
+
+function updateZoneSaveState() {
+  const allValid = zoneDraw.zones.length > 0 && zoneDraw.zones.every((z) =>
+    String(z.name || "").trim().length > 0 && Array.isArray(z.points) && z.points.length >= 3
+  );
+  el.saveZoneBtn.disabled = !allValid;
+  const az = activeDraftZone();
+  if (el.zeUndoBtn) el.zeUndoBtn.disabled = !(az && az.points.length > 0);
+  if (el.zeRedrawBtn) el.zeRedrawBtn.disabled = !(az && az.points.length > 0);
+  if (el.zeCanvasHint) {
+    if (!az) {
+      el.zeCanvasHint.textContent = "Tambah zona terlebih dahulu.";
+    } else if (az.points.length < 3) {
+      el.zeCanvasHint.textContent =
+        "Klik kanvas untuk menambah titik (" + az.points.length + "/3 min).";
+    } else {
+      el.zeCanvasHint.textContent =
+        "Klik untuk tambah titik atau seret titik sudut untuk menggeser.";
+    }
+  }
+}
+
+function renderZoneEditorList() {
+  if (!el.zeZoneList) return;
+  const canDelete = zoneDraw.zones.length > 1;
+  el.zeZoneList.innerHTML = zoneDraw.zones.map((z, idx) => {
+    const isSel = idx === zoneDraw.activeIndex;
+    const dirLbl = DIR_SHORT_LABELS[z.direction] || z.direction || "Semua Arah";
+    const ptsCount = Array.isArray(z.points) ? z.points.length : 0;
+    const displayName = String(z.name || "").trim() || "(Belum diberi nama)";
+    return (
+      '<li class="ze-row' + (isSel ? " is-selected" : "") + '" data-idx="' + idx + '">' +
+        '<span class="ze-row-dot" style="background:' + escapeHtml(z.color || "#eab308") + '"></span>' +
+        '<div class="ze-row-meta">' +
+          '<span class="ze-row-name">' + escapeHtml(displayName) + "</span>" +
+          '<span class="ze-row-sub">' + escapeHtml(dirLbl) + " / " + ptsCount + " titik</span>" +
+        "</div>" +
+        '<div class="ze-row-actions">' +
+          '<button type="button" class="ze-row-btn" data-action="select" data-idx="' + idx + '">' +
+            (isSel ? "Aktif" : "Pilih") +
+          "</button>" +
+          '<button type="button" class="ze-row-btn is-danger" data-action="delete" data-idx="' + idx + '"' +
+            (canDelete ? "" : " disabled") + ">Hapus</button>" +
+        "</div>" +
+      "</li>"
+    );
+  }).join("");
+}
+
+function syncZoneEditorForm() {
+  const az = activeDraftZone();
+  if (!az) return;
+  if (el.zeNameInput) el.zeNameInput.value = az.name || "";
+  if (el.zeDirSelect) el.zeDirSelect.value = az.direction || "all";
+  if (el.zeSwatches) {
+    const targetColor = String(az.color || "").toLowerCase();
+    el.zeSwatches.querySelectorAll(".ze-swatch").forEach((btn) => {
+      const match = String(btn.dataset.color || "").toLowerCase() === targetColor;
+      btn.classList.toggle("is-selected", match);
+      btn.setAttribute("aria-pressed", match ? "true" : "false");
+    });
+  }
+  renderZoneEditorList();
+  updateZoneSaveState();
 }
 
 function videoBox() {
@@ -702,40 +889,92 @@ function fitZoneCanvas() {
   canvas.height = canvas.clientHeight * dpr;
 }
 
+function drawPolygonBadge(ctx, px, py, text, color, dpr, isActive) {
+  if (!text) return;
+  ctx.save();
+  ctx.font = (isActive ? "600 " : "500 ") + Math.round(11 * dpr) + "px Inter, sans-serif";
+  const padX = 7 * dpr;
+  const boxH = 20 * dpr;
+  const tw = ctx.measureText(text).width;
+  const bw = tw + padX * 2 + 4 * dpr;
+  const bx = Math.max(4 * dpr, px);
+  const by = Math.max(4 * dpr, py - boxH - 4 * dpr);
+  ctx.fillStyle = isActive ? "rgba(11, 17, 26, 0.92)" : "rgba(11, 17, 26, 0.78)";
+  ctx.fillRect(bx, by, bw, boxH);
+  ctx.fillStyle = color;
+  ctx.fillRect(bx, by, 3.5 * dpr, boxH);
+  ctx.fillStyle = isActive ? "#ffffff" : "#e2e8f0";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, bx + padX + 2 * dpr, by + boxH / 2);
+  ctx.restore();
+}
+
+function drawSingleDraftZone(ctx, z, box, dpr, isActive) {
+  if (!z || !Array.isArray(z.points) || z.points.length === 0) return;
+  const toPx = (p) => [
+    (box.x + p[0] * box.w) * dpr,
+    (box.y + p[1] * box.h) * dpr,
+  ];
+  const pts = z.points.map(toPx);
+  const color = z.color || "#38bdf8";
+
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  if (pts.length >= 3) ctx.closePath();
+  if (pts.length >= 3) {
+    ctx.fillStyle = hexToRgba(color, isActive ? 0.22 : 0.10);
+    ctx.fill();
+  }
+  ctx.strokeStyle = isActive ? color : hexToRgba(color, 0.75);
+  ctx.lineWidth = (isActive ? 2.5 : 1.5) * dpr;
+  ctx.stroke();
+
+  if (isActive) {
+    for (const [px, py] of pts) {
+      ctx.beginPath();
+      ctx.arc(px, py, 5.5 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+    }
+  } else {
+    for (const [px, py] of pts) {
+      ctx.beginPath();
+      ctx.arc(px, py, 3 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = hexToRgba(color, 0.75);
+      ctx.fill();
+    }
+  }
+
+  let minX = pts[0][0];
+  let minY = pts[0][1];
+  pts.forEach(([px, py]) => {
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+  });
+  drawPolygonBadge(ctx, minX, minY, String(z.name || "").trim(), color, dpr, isActive);
+}
+
 function drawZonePreview() {
   const canvas = zoneCanvas();
   if (!canvas) return;
   zoneDraw.raf = null;
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (!zoneDraw.active || zoneDraw.points.length === 0) return;
+  if (!zoneDraw.active || !zoneDraw.zones.length) return;
 
   const box = videoBox();
   if (!box) return;
   const dpr = window.devicePixelRatio || 1;
-  const toPx = (p) => [
-    (box.x + p[0] * box.w) * dpr,
-    (box.y + p[1] * box.h) * dpr,
-  ];
 
-  const pts = zoneDraw.points.map(toPx);
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], pts[0][1]);
-  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-  ctx.lineTo(pts[0][0], pts[0][1]);
-  ctx.closePath();
-  ctx.fillStyle = ZONE_COLORS.fill;
-  ctx.fill();
-  ctx.strokeStyle = ZONE_COLORS.line;
-  ctx.lineWidth = 2 * dpr;
-  ctx.stroke();
-
-  for (const [px, py] of pts) {
-    ctx.beginPath();
-    ctx.arc(px, py, 4 * dpr, 0, Math.PI * 2);
-    ctx.fillStyle = ZONE_COLORS.line;
-    ctx.fill();
-  }
+  zoneDraw.zones.forEach((z, idx) => {
+    if (idx !== zoneDraw.activeIndex) drawSingleDraftZone(ctx, z, box, dpr, false);
+  });
+  const active = activeDraftZone();
+  if (active) drawSingleDraftZone(ctx, active, box, dpr, true);
 }
 
 function scheduleZonePreview() {
@@ -743,21 +982,32 @@ function scheduleZonePreview() {
 }
 
 function startZoneDraw() {
+  if (!selectedId) return;
+  const node = nodes.get(selectedId);
   zoneDraw.active = true;
-  zoneDraw.points = [];
+  zoneDraw.zones = nodeZonesToDraft(node);
+  zoneDraw.activeIndex = 0;
+  zoneDraw.dragPointIndex = -1;
+  zoneDraw.suppressNextClick = false;
+
+  if (el.zoneEditorPanel) el.zoneEditorPanel.hidden = false;
   fitZoneCanvas();
+  syncZoneEditorForm();
   scheduleZonePreview();
   zoneCanvas().style.cursor = "crosshair";
   el.saveZoneBtn.hidden = false;
-  el.saveZoneBtn.disabled = true;
-  document.getElementById("draw-zone-label").textContent = "Batal Gambar";
-  el.controlStatus.textContent = "Klik kanvas untuk menandai titik zona.";
+  document.getElementById("draw-zone-label").textContent = "Batal Edit";
+  el.controlStatus.textContent = "Mode editor zona aktif. Klik kanvas atau ubah daftar zona.";
 }
 
 function cancelZoneDraw() {
   zoneDraw.active = false;
-  zoneDraw.points = [];
+  zoneDraw.zones = [];
+  zoneDraw.activeIndex = 0;
+  zoneDraw.dragPointIndex = -1;
+  zoneDraw.suppressNextClick = false;
   if (zoneDraw.raf != null) { cancelAnimationFrame(zoneDraw.raf); zoneDraw.raf = null; }
+  if (el.zoneEditorPanel) el.zoneEditorPanel.hidden = true;
   const canvas = zoneCanvas();
   if (canvas) {
     canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
@@ -765,32 +1015,60 @@ function cancelZoneDraw() {
   }
   el.saveZoneBtn.hidden = true;
   el.saveZoneBtn.disabled = true;
-  document.getElementById("draw-zone-label").textContent = "Gambar Zona";
+  document.getElementById("draw-zone-label").textContent = "Edit Zona";
   el.controlStatus.textContent = "";
 }
 
 async function saveZone() {
-  if (!selectedId || zoneDraw.points.length < 3) return;
+  if (!selectedId || !zoneDraw.zones.length) return;
+  const invalid = zoneDraw.zones.find((z) =>
+    !String(z.name || "").trim() || !Array.isArray(z.points) || z.points.length < 3
+  );
+  if (invalid) {
+    el.controlStatus.textContent = "Setiap zona harus memiliki nama dan minimal 3 titik.";
+    return;
+  }
+  const node = nodes.get(selectedId);
+  const { fw, fh } = frameDimsForNode(node);
+  const payloadZones = zoneDraw.zones.map((z) => ({
+    id: z.id,
+    name: String(z.name).trim(),
+    direction: z.direction || "all",
+    color: z.color || "#eab308",
+    points: z.points.map((p) => [Number(p[0].toFixed(6)), Number(p[1].toFixed(6))]),
+  }));
+
   el.saveZoneBtn.disabled = true;
   el.controlStatus.textContent = "Menyimpan zona...";
   try {
     const res = await postControlFetch(
-      API_BASE + "/control/" + encodeURIComponent(selectedId) + "/update_zone",
+      API_BASE + "/nodes/" + encodeURIComponent(selectedId) + "/zones",
       {
+        method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ points: zoneDraw.points.map((p) => [p[0], p[1]]) }),
+        body: JSON.stringify({
+          frame_width: fw,
+          frame_height: fh,
+          zones: payloadZones,
+        }),
       },
       true
     );
     if (res.status === 401) throw new Error("API Key diperlukan / tidak valid (401)");
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.detail || ("HTTP " + res.status));
+    if (nodes.has(selectedId) && Array.isArray(body.zones)) {
+      nodes.get(selectedId).zones = body.zones;
+    }
     cancelZoneDraw();
     await loadRegistry().catch(() => { });
     await poll();
-    el.controlStatus.textContent = "Zona baru disimpan & aktif.";
+    const cur = currentAnalyticsNode();
+    if (cur) renderAnalytics(cur);
+    el.controlStatus.textContent = "Semua zona (" + payloadZones.length + ") disimpan & aktif.";
   } catch (err) {
-    el.saveZoneBtn.disabled = false;
-    el.controlStatus.textContent = "Zona gagal dikirim: " + err.message;
+    updateZoneSaveState();
+    el.controlStatus.textContent = "Zona gagal disimpan: " + err.message;
   }
 }
 
@@ -799,16 +1077,185 @@ el.drawZoneBtn.addEventListener("click", () => {
 });
 el.saveZoneBtn.addEventListener("click", saveZone);
 
-zoneCanvas().addEventListener("click", (event) => {
+if (el.zeAddBtn) {
+  el.zeAddBtn.addEventListener("click", () => {
+    if (!zoneDraw.active) return;
+    const idx = zoneDraw.zones.length;
+    zoneDraw.zones.push({
+      id: nextDraftZoneId(),
+      name: "Arah " + (idx + 1),
+      direction: "all",
+      color: ZONE_SWATCHES[idx % ZONE_SWATCHES.length],
+      points: [],
+    });
+    zoneDraw.activeIndex = zoneDraw.zones.length - 1;
+    syncZoneEditorForm();
+    scheduleZonePreview();
+    if (el.zeNameInput) {
+      el.zeNameInput.focus();
+      el.zeNameInput.select();
+    }
+  });
+}
+
+if (el.zeZoneList) {
+  el.zeZoneList.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-action]");
+    if (!btn) return;
+    const idx = Number(btn.dataset.idx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= zoneDraw.zones.length) return;
+    if (btn.dataset.action === "select") {
+      zoneDraw.activeIndex = idx;
+      syncZoneEditorForm();
+      scheduleZonePreview();
+    } else if (btn.dataset.action === "delete") {
+      if (zoneDraw.zones.length <= 1) return;
+      zoneDraw.zones.splice(idx, 1);
+      if (zoneDraw.activeIndex >= zoneDraw.zones.length) {
+        zoneDraw.activeIndex = zoneDraw.zones.length - 1;
+      }
+      syncZoneEditorForm();
+      scheduleZonePreview();
+    }
+  });
+}
+
+if (el.zeNameInput) {
+  el.zeNameInput.addEventListener("input", () => {
+    const az = activeDraftZone();
+    if (!az) return;
+    az.name = el.zeNameInput.value;
+    renderZoneEditorList();
+    updateZoneSaveState();
+    scheduleZonePreview();
+  });
+}
+
+if (el.zeDirSelect) {
+  el.zeDirSelect.addEventListener("change", () => {
+    const az = activeDraftZone();
+    if (!az) return;
+    az.direction = el.zeDirSelect.value;
+    renderZoneEditorList();
+  });
+}
+
+if (el.zeSwatches) {
+  el.zeSwatches.addEventListener("click", (event) => {
+    const btn = event.target.closest(".ze-swatch");
+    const az = activeDraftZone();
+    if (!btn || !az) return;
+    az.color = btn.dataset.color || "#eab308";
+    syncZoneEditorForm();
+    scheduleZonePreview();
+  });
+}
+
+if (el.zeUndoBtn) {
+  el.zeUndoBtn.addEventListener("click", () => {
+    const az = activeDraftZone();
+    if (!az || !az.points.length) return;
+    az.points.pop();
+    renderZoneEditorList();
+    updateZoneSaveState();
+    scheduleZonePreview();
+  });
+}
+
+if (el.zeRedrawBtn) {
+  el.zeRedrawBtn.addEventListener("click", () => {
+    const az = activeDraftZone();
+    if (!az) return;
+    az.points = [];
+    renderZoneEditorList();
+    updateZoneSaveState();
+    scheduleZonePreview();
+  });
+}
+
+function findZoneVertexNear(az, cx, cy, box) {
+  if (!az || !Array.isArray(az.points) || !box) return -1;
+  const hitR2 = 14 * 14;
+  let bestIdx = -1;
+  let bestD2 = hitR2;
+  az.points.forEach((p, idx) => {
+    const px = box.x + p[0] * box.w;
+    const py = box.y + p[1] * box.h;
+    const d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+    if (d2 <= bestD2) {
+      bestD2 = d2;
+      bestIdx = idx;
+    }
+  });
+  return bestIdx;
+}
+
+zoneCanvas().addEventListener("pointerdown", (event) => {
   if (!zoneDraw.active) return;
   const box = videoBox();
-  if (!box) return;
+  const az = activeDraftZone();
+  if (!box || !az) return;
+  const rect = zoneCanvas().getBoundingClientRect();
+  const cx = event.clientX - rect.left;
+  const cy = event.clientY - rect.top;
+  const hitIdx = findZoneVertexNear(az, cx, cy, box);
+  if (hitIdx >= 0) {
+    zoneDraw.dragPointIndex = hitIdx;
+    zoneDraw.suppressNextClick = true;
+    zoneCanvas().style.cursor = "grabbing";
+    if (typeof zoneCanvas().setPointerCapture === "function") {
+      try { zoneCanvas().setPointerCapture(event.pointerId); } catch (err) { }
+    }
+  }
+});
+
+zoneCanvas().addEventListener("pointermove", (event) => {
+  if (!zoneDraw.active) return;
+  const box = videoBox();
+  const az = activeDraftZone();
+  if (!box || !az) return;
+  const rect = zoneCanvas().getBoundingClientRect();
+  const cx = event.clientX - rect.left;
+  const cy = event.clientY - rect.top;
+  if (zoneDraw.dragPointIndex >= 0 && zoneDraw.dragPointIndex < az.points.length) {
+    const nx = Math.max(0, Math.min(1, (cx - box.x) / box.w));
+    const ny = Math.max(0, Math.min(1, (cy - box.y) / box.h));
+    az.points[zoneDraw.dragPointIndex] = [nx, ny];
+    scheduleZonePreview();
+    return;
+  }
+  const hitIdx = findZoneVertexNear(az, cx, cy, box);
+  zoneCanvas().style.cursor = hitIdx >= 0 ? "grab" : "crosshair";
+});
+
+function endVertexDrag(event) {
+  if (zoneDraw.dragPointIndex < 0) return;
+  zoneDraw.dragPointIndex = -1;
+  zoneCanvas().style.cursor = "crosshair";
+  if (event && typeof zoneCanvas().releasePointerCapture === "function") {
+    try { zoneCanvas().releasePointerCapture(event.pointerId); } catch (err) { }
+  }
+}
+
+zoneCanvas().addEventListener("pointerup", endVertexDrag);
+zoneCanvas().addEventListener("pointercancel", endVertexDrag);
+
+zoneCanvas().addEventListener("click", (event) => {
+  if (!zoneDraw.active) return;
+  if (zoneDraw.suppressNextClick) {
+    zoneDraw.suppressNextClick = false;
+    return;
+  }
+  const az = activeDraftZone();
+  const box = videoBox();
+  if (!az || !box) return;
   const rect = zoneCanvas().getBoundingClientRect();
   const cx = event.clientX - rect.left;
   const cy = event.clientY - rect.top;
   if (cx < box.x || cx > box.x + box.w || cy < box.y || cy > box.y + box.h) return;
-  zoneDraw.points.push([(cx - box.x) / box.w, (cy - box.y) / box.h]);
-  el.saveZoneBtn.disabled = zoneDraw.points.length < 3;
+  az.points.push([(cx - box.x) / box.w, (cy - box.y) / box.h]);
+  renderZoneEditorList();
+  updateZoneSaveState();
   scheduleZonePreview();
 });
 
@@ -838,6 +1285,8 @@ function openCounting(id) {
   selectedId = id;
   selectedDate = null;
   selectedHour = null;
+  selectedDirection = "";
+  slotDirOptionsKey = "";
   historicalNodes.clear();
   closeCalendar();
   updateDatePickerButton();
@@ -912,6 +1361,10 @@ document.addEventListener("keydown", (event) => {
   }
   if (!el.calPopover.hidden) {
     closeCalendar();
+    return;
+  }
+  if (zoneDraw.active) {
+    cancelZoneDraw();
     return;
   }
   if (el.viewCount.classList.contains("is-visible")) {
@@ -997,6 +1450,8 @@ async function selectDate(dateStr) {
   const next = !dateStr || dateStr === todayWibDate ? null : dateStr;
   selectedDate = next;
   selectedHour = null;
+  selectedDirection = "";
+  slotDirOptionsKey = "";
   updateDatePickerButton();
   closeCalendar();
 
@@ -1086,6 +1541,113 @@ function currentAnalyticsNode() {
   return nodes.get(selectedId) || null;
 }
 
+function aggregateSlotByDirection(node) {
+  const agg = {};
+  Object.values(node && node.slotCounts ? node.slotCounts : {}).forEach((sb) => {
+    const bd = sb && sb.by_direction;
+    if (!bd || typeof bd !== "object") return;
+    Object.entries(bd).forEach(([name, counts]) => {
+      if (!counts || typeof counts !== "object") return;
+      if (!agg[name]) agg[name] = { motor: 0, mobil: 0, truk: 0 };
+      agg[name].motor += Number(counts.motor) || 0;
+      agg[name].mobil += Number(counts.mobil) || 0;
+      agg[name].truk += Number(counts.truk) || 0;
+    });
+  });
+  return agg;
+}
+
+function effectiveByDirection(node) {
+  const direct = (node && node.byDirection && typeof node.byDirection === "object")
+    ? node.byDirection
+    : {};
+  if (Object.keys(direct).length > 0) return direct;
+  return aggregateSlotByDirection(node);
+}
+
+function renderDirectionSummary(node, liveNode) {
+  if (!el.dirSummaryCard || !el.dirSummaryList) return;
+  const zones = (node && Array.isArray(node.zones) && node.zones.length)
+    ? node.zones
+    : ((liveNode && Array.isArray(liveNode.zones)) ? liveNode.zones : []);
+  const byDir = effectiveByDirection(node);
+
+  const colorMap = new Map();
+  const orderedNames = [];
+  zones.forEach((z, idx) => {
+    if (!z || typeof z !== "object") return;
+    const name = String(z.name || "").trim();
+    if (!name) return;
+    if (!colorMap.has(name)) {
+      colorMap.set(name, String(z.color || ZONE_SWATCHES[idx % ZONE_SWATCHES.length]));
+      orderedNames.push(name);
+    }
+  });
+  Object.keys(byDir).forEach((name) => {
+    if (!orderedNames.includes(name)) orderedNames.push(name);
+  });
+
+  const entries = orderedNames
+    .filter((name) => Boolean(byDir[name]) || zones.length > 1)
+    .map((name, idx) => {
+      const b = byDir[name] || {};
+      const m = Number(b.motor) || 0;
+      const c = Number(b.mobil) || 0;
+      const t = Number(b.truk) || 0;
+      return {
+        name,
+        color: colorMap.get(name) || ZONE_SWATCHES[idx % ZONE_SWATCHES.length],
+        motor: m,
+        mobil: c,
+        truk: t,
+        total: m + c + t,
+      };
+    });
+
+  const isSingleLegacy = entries.length <= 1 && zones.length <= 1 && (
+    entries.length === 0 ||
+    ["Utama", "zone", "Zona 1"].includes(entries[0].name)
+  );
+  if (isSingleLegacy || entries.length === 0) {
+    el.dirSummaryCard.hidden = true;
+    el.dirSummaryList.innerHTML = "";
+    return;
+  }
+
+  const sumAll = entries.reduce((acc, item) => acc + item.total, 0);
+  el.dirSummaryCard.hidden = false;
+  if (el.dirSummaryCount) {
+    el.dirSummaryCount.textContent = entries.length + " arah";
+  }
+
+  el.dirSummaryList.innerHTML = entries.map((item) => {
+    const pct = sumAll > 0 ? Math.round((item.total / sumAll) * 100) : 0;
+    const widthPct = sumAll > 0 ? Math.max(item.total > 0 ? 3 : 0, (item.total / sumAll) * 100) : 0;
+    return (
+      '<div class="dir-row">' +
+        '<div class="dir-row-top">' +
+          '<span class="dir-row-name">' +
+            '<i class="dir-dot" style="background:' + escapeHtml(item.color) + '"></i>' +
+            "<span>" + escapeHtml(item.name) + "</span>" +
+          "</span>" +
+          '<span class="dir-row-total">' + fmtNum(item.total) +
+            '<span class="dir-row-pct">(' + pct + "%)</span>" +
+          "</span>" +
+        "</div>" +
+        '<div class="dir-bar-track" aria-hidden="true">' +
+          '<div class="dir-bar-fill" style="width:' + widthPct.toFixed(1) + "%;background:" +
+            escapeHtml(item.color) + '"></div>' +
+        "</div>" +
+        '<div class="dir-row-breakdown">' +
+          '<span><i class="bd-motor"></i>Motor ' + fmtNum(item.motor) + "</span>" +
+          '<span><i class="bd-mobil"></i>Mobil ' + fmtNum(item.mobil) + "</span>" +
+          '<span><i class="bd-truk"></i>Truk/Bus ' + fmtNum(item.truk) + "</span>" +
+        "</div>" +
+      "</div>"
+    );
+  }).join("");
+}
+
 function renderAnalytics(node) {
   const liveNode = nodes.get(node.id) || node;
   const cls = stClass(selectedDate ? liveNode : node);
@@ -1114,6 +1676,7 @@ function renderAnalytics(node) {
     ? "24 jam - " + formatShortDateId(selectedDate) + " (WIB)"
     : "24 jam (00:00 - 23:00 WIB)";
 
+  renderDirectionSummary(node, liveNode);
   renderChart(node);
   renderGauge(liveNode);
 }
@@ -1276,10 +1839,49 @@ function defaultDrilldownHour(points, node) {
   return "00";
 }
 
+function availableSlotDirections(node) {
+  const dirs = [];
+  const addDir = (name) => {
+    const clean = String(name || "").trim();
+    if (clean && !dirs.includes(clean)) dirs.push(clean);
+  };
+  const zones = (node && Array.isArray(node.zones)) ? node.zones : [];
+  if (zones.length > 1) {
+    zones.forEach((z) => {
+      if (z && typeof z === "object") addDir(z.name);
+    });
+  }
+  Object.keys((node && node.byDirection) || {}).forEach(addDir);
+  Object.values((node && node.slotCounts) || {}).forEach((sb) => {
+    if (sb && sb.by_direction && typeof sb.by_direction === "object") {
+      Object.keys(sb.by_direction).forEach(addDir);
+    }
+  });
+  return dirs;
+}
+
+function syncSlotDirectionSelect(node) {
+  if (!el.slotDirSelect) return;
+  const dirs = availableSlotDirections(node);
+  if (selectedDirection && !dirs.includes(selectedDirection)) {
+    selectedDirection = "";
+  }
+  const nextKey = dirs.join("\u0001");
+  if (nextKey !== slotDirOptionsKey) {
+    slotDirOptionsKey = nextKey;
+    el.slotDirSelect.innerHTML =
+      '<option value="">Semua Arah</option>' +
+      dirs.map((d) => '<option value="' + escapeHtml(d) + '">' + escapeHtml(d) + "</option>").join("");
+  }
+  el.slotDirSelect.value = selectedDirection;
+  el.slotDirSelect.disabled = dirs.length === 0;
+}
+
 function renderSlotDetail(node, points) {
   if (!selectedHour || !/^\d{2}$/.test(selectedHour)) {
     selectedHour = defaultDrilldownHour(points, node);
   }
+  syncSlotDirectionSelect(node);
 
   el.slotHourSelect.innerHTML = points.map((p) => {
     const suffix = p.total > 0 ? " (" + fmtNum(p.total) + ")" : "";
@@ -1299,10 +1901,22 @@ function renderSlotDetail(node, points) {
   const rows = [0, 15, 30, 45].map((m) => {
     const skey = selectedHour + ":" + String(m).padStart(2, "0");
     const b = slots[skey] || {};
-    const motor = Number(b.motor) || 0;
-    const mobil = Number(b.mobil) || 0;
-    const truk = Number(b.truk) || 0;
-    const tot = Math.max(Number(b.total) || 0, motor + mobil + truk);
+    let motor = 0;
+    let mobil = 0;
+    let truk = 0;
+    let tot = 0;
+    if (selectedDirection) {
+      const db = (b.by_direction && b.by_direction[selectedDirection]) || {};
+      motor = Number(db.motor) || 0;
+      mobil = Number(db.mobil) || 0;
+      truk = Number(db.truk) || 0;
+      tot = motor + mobil + truk;
+    } else {
+      motor = Number(b.motor) || 0;
+      mobil = Number(b.mobil) || 0;
+      truk = Number(b.truk) || 0;
+      tot = Math.max(Number(b.total) || 0, motor + mobil + truk);
+    }
     sumM += motor;
     sumC += mobil;
     sumT += truk;
@@ -1325,9 +1939,12 @@ function renderSlotDetail(node, points) {
   el.slotDetailBody.innerHTML = rows.join("");
 
   if (el.slotDetailFoot) {
+    const footLabel = selectedDirection
+      ? "Total Jam " + selectedHour + ":00 (" + escapeHtml(selectedDirection) + ")"
+      : "Total Jam " + selectedHour + ":00";
     el.slotDetailFoot.innerHTML =
       "<tr>" +
-        "<td>Total Jam " + selectedHour + ":00</td>" +
+        "<td>" + footLabel + "</td>" +
         '<td class="ft-motor">' + fmtNum(sumM) + "</td>" +
         '<td class="ft-mobil">' + fmtNum(sumC) + "</td>" +
         '<td class="ft-truk">' + fmtNum(sumT) + "</td>" +
@@ -1351,6 +1968,14 @@ el.chart.addEventListener("click", (event) => {
 el.slotHourSelect.addEventListener("change", () => {
   selectChartHour(el.slotHourSelect.value);
 });
+
+if (el.slotDirSelect) {
+  el.slotDirSelect.addEventListener("change", () => {
+    selectedDirection = el.slotDirSelect.value || "";
+    const node = currentAnalyticsNode();
+    if (node) renderChart(node);
+  });
+}
 
 function renderChart(node) {
   const points = chartData(node);
@@ -1431,6 +2056,7 @@ async function loadRegistry() {
       motor: (prev && prev.motor) || 0,
       mobil: (prev && prev.mobil) || 0,
       truk: (prev && prev.truk) || 0,
+      byDirection: (prev && prev.byDirection) || {},
       occupancy: (prev && prev.occupancy) || 0,
       online: prev ? prev.online : false,
       status: (prev && prev.status) || "OFFLINE",
@@ -1464,6 +2090,8 @@ function mapNodePayload(id, incoming, prev) {
     motor: incoming.motor || 0,
     mobil: incoming.mobil || 0,
     truk: incoming.truk || 0,
+    byDirection: incoming.by_direction != null
+      ? incoming.by_direction : (prev && prev.byDirection) || {},
     occupancy: incoming.occupancy || 0,
     online: incoming.online != null
       ? Boolean(incoming.online) : (prev && prev.online) || false,

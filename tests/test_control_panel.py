@@ -9,6 +9,8 @@ from scripts.launcher.atcs_control_panel import (
     STATE_RUNNING,
     STATE_STARTING,
     STATUS_META,
+    format_node_choice,
+    load_node_choices,
 )
 
 
@@ -166,3 +168,89 @@ def test_status_meta_matches_ui_spec():
     assert STATUS_META[STATE_STARTING]["badge"] == "STATUS: MENYALAKAN"
     assert STATUS_META[STATE_RUNNING]["badge"] == "STATUS: RUNNING"
     assert STATUS_META[STATE_RUNNING]["headline"] == "Program dinyalakan"
+
+
+def test_load_node_choices_reads_yaml_and_falls_back(tmp_path: Path):
+    assert load_node_choices(tmp_path) == []
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "nodes.yaml").write_text(
+        "nodes:\n"
+        "  - id: node_01\n"
+        "    nama: Simpang Omnia\n"
+        "  - id: node_02\n",
+        encoding="utf-8",
+    )
+
+    choices = load_node_choices(tmp_path)
+    assert choices == [("node_01", "Simpang Omnia"), ("node_02", "node_02")]
+    assert format_node_choice("node_01", "Simpang Omnia") == "node_01 - Simpang Omnia"
+    assert format_node_choice("node_02", "node_02") == "node_02"
+
+
+def test_start_manual_counting_command_prevents_duplicates_and_resets(tmp_path: Path):
+    spawned_cmds = []
+    manual_proc = _DummyProc(pid=99101, alive=True)
+
+    def fake_manual_spawn(cmd, root):
+        spawned_cmds.append((cmd, root))
+        return manual_proc
+
+    ctrl = ATCSController(
+        project_root=tmp_path,
+        health_checker=lambda _url: False,
+        manual_spawner=fake_manual_spawn,
+    )
+
+    res1 = ctrl.start_manual_counting("node_02")
+    assert res1["ok"] is True
+    assert res1["running"] is True
+    assert res1["already_running"] is False
+    assert res1["node_id"] == "node_02"
+    assert str(ctrl.manual_script) in res1["cmd"]
+    assert "--api-url" in res1["cmd"]
+    assert "--node" in res1["cmd"] and "node_02" in res1["cmd"]
+    assert len(spawned_cmds) == 1
+    assert ctrl.is_manual_counting_running() is True
+
+    # Polling reflects active manual counting without touching main.py state
+    poll_active = ctrl.refresh_status()
+    assert poll_active["state"] == STATE_OFF
+    assert poll_active["manual_running"] is True
+    assert poll_active["manual_node_id"] == "node_02"
+
+    # Second launch while active is blocked (no duplicate window)
+    res2 = ctrl.start_manual_counting("node_01")
+    assert res2["ok"] is False
+    assert res2["already_running"] is True
+    assert res2["running"] is True
+    assert len(spawned_cmds) == 1
+
+    # Simulate user closing OpenCV window (ESC / X)
+    manual_proc.alive = False
+    poll_closed = ctrl.refresh_status()
+    assert poll_closed["manual_running"] is False
+    assert poll_closed["manual_node_id"] is None
+
+    # Can launch again cleanly without --node when node_id is None
+    manual_proc2 = _DummyProc(pid=99102, alive=True)
+    ctrl._custom_manual_spawner = lambda cmd, root: spawned_cmds.append((cmd, root)) or manual_proc2
+    res3 = ctrl.start_manual_counting(None)
+    assert res3["ok"] is True
+    assert "--node" not in res3["cmd"]
+
+
+def test_stop_manual_counting_cleans_up_running_process(tmp_path: Path):
+    manual_proc = _DummyProc(pid=99202, alive=True)
+    ctrl = ATCSController(
+        project_root=tmp_path,
+        health_checker=lambda _url: False,
+        manual_spawner=lambda _cmd, _root: manual_proc,
+    )
+
+    assert ctrl.stop_manual_counting() is False
+    ctrl.start_manual_counting("node_01")
+    assert ctrl.stop_manual_counting() is True
+    assert manual_proc.terminated is True
+    assert ctrl.is_manual_counting_running() is False
