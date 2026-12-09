@@ -1,0 +1,173 @@
+/* Smart ATCS Banyumas: Cybernetic Tactical HUD tokens.
+   Layer 1: Primitives | Layer 2: Semantic (Night Grid / Daylight Tactical) | Layer 3: Component */
+
+:root {
+  /* Layer 1: Primitives */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  --radius-none: 0px;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+
+  /* Signature chamfered 45-degree corner clip paths */
+  --chamfer-sm: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+  --chamfer-md: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+
+  --font-display: "Chakra Petch", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Barlow", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --topbar-h: 56px;
+
+  --z-map: 1;
+  --z-map-ui: 620;
+  --z-hover: 700;
+  --z-banner: 850;
+  --z-topbar: 900;
+  --z-modal: 960;
+  --z-tooltip: 980;
+}
+
+/* Layer 2: Night Grid Obsidian (Dark Default) */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #07090F;
+  --bg-surface: #0D111C;
+  --bg-surface-2: #141B2B;
+  --bg-surface-3: #1D273D;
+  --bg-stage: #04060A;
+  --bg-scrim: rgba(4, 6, 10, 0.8);
+
+  --border-subtle: #1E2840;
+  --border-default: #2B3A5C;
+  --border-control: #587196;
+
+  --ink-primary: #ECF4FF;
+  --ink-secondary: #B4C4DA;
+  --ink-muted: #94A9C6;
+
+  --cyber-primary: #22E5FF;
+  --cyber-primary-hover: #5CEEFF;
+  --cyber-on-primary: #041218;
+  --cyber-tint: rgba(34, 229, 255, 0.12);
+
+  --hazard-solid: #FFE600;
+  --hazard-ink: #FFE600;
+  --hazard-on-solid: #07090F;
+
+  --crimson-ink: #FF5C85;
+  --crimson-bd: #FF2E63;
+  --focus-ring: #FFE600;
+
+  /* Vehicle class colors match OpenCV bounding boxes */
+  --veh-motor: #22C55E;
+  --veh-mobil: #EF4444;
+  --veh-truk: #FFE600;
+
+  --st-lancar-dot: #10B981;
+  --st-lancar-bg: #0A2620;
+  --st-lancar-ink: #5EF2B8;
+  --st-lancar-bd: #196B52;
+
+  --st-padat-dot: #FFE600;
+  --st-padat-bg: #292209;
+  --st-padat-ink: #FFE66D;
+  --st-padat-bd: #7A6714;
+
+  --st-macet-dot: #FF2E63;
+  --st-macet-bg: #2E0E18;
+  --st-macet-ink: #FF8FA8;
+  --st-macet-bd: #8C1D3A;
+
+  --st-offline-dot: #64748B;
+  --st-offline-bg: #1B2336;
+  --st-offline-ink: #B8C7DC;
+  --st-offline-bd: #435578;
+
+  --shadow-float: 0 8px 24px rgba(0, 0, 0, 0.6);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.78);
+  --hud-glow: 0 0 0 1px rgba(34, 229, 255, 0.35), 0 0 18px rgba(34, 229, 255, 0.14);
+  --map-tile-filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(102%) saturate(65%);
+  --pin-ring: #07090F;
+}
+
+/* Layer 2: Daylight Tactical Chrome (Light Mode) */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #E8EDF4;
+  --bg-surface: #FFFFFF;
+  --bg-surface-2: #EFF3F8;
+  --bg-surface-3: #DFE6F0;
+  --bg-stage: #0D111C;
+  --bg-scrim: rgba(10, 16, 27, 0.52);
+
+  --border-subtle: #D5DEE9;
+  --border-default: #B8C5D6;
+  --border-control: #5D708A;
+
+  --ink-primary: #0A101B;
+  --ink-secondary: #2A384D;
+  --ink-muted: #425268;
+
+  --cyber-primary: #006B7D;
+  --cyber-primary-hover: #005463;
+  --cyber-on-primary: #FFFFFF;
+  --cyber-tint: rgba(0, 107, 125, 0.10);
+
+  --hazard-solid: #FFE600;
+  --hazard-ink: #8A5A00;
+  --hazard-on-solid: #0A101B;
+
+  --crimson-ink: #B81442;
+  --crimson-bd: #B81442;
+  --focus-ring: #006B7D;
+
+  --veh-motor: #16A34A;
+  --veh-mobil: #DC2626;
+  --veh-truk: #CA8A04;
+
+  --st-lancar-dot: #059669;
+  --st-lancar-bg: #E6F9F1;
+  --st-lancar-ink: #065F46;
+  --st-lancar-bd: #6EE7B7;
+
+  --st-padat-dot: #D97706;
+  --st-padat-bg: #FEF6D8;
+  --st-padat-ink: #854D0E;
+  --st-padat-bd: #FACC15;
+
+  --st-macet-dot: #E11D48;
+  --st-macet-bg: #FCE8EE;
+  --st-macet-ink: #9F1239;
+  --st-macet-bd: #FDA4AF;
+
+  --st-offline-dot: #64748B;
+  --st-offline-bg: #E8EEF5;
+  --st-offline-ink: #334155;
+  --st-offline-bd: #B8C5D6;
+
+  --shadow-float: 0 6px 18px rgba(10, 16, 27, 0.12);
+  --shadow-popover: 0 14px 32px rgba(10, 16, 27, 0.18);
+  --hud-glow: 0 0 0 1px rgba(0, 107, 125, 0.25);
+  --map-tile-filter: saturate(0.75) contrast(1.02);
+  --pin-ring: #FFFFFF;
+}
+
+/* Layer 3: Component tokens */
+:root {
+  --topbar-bg: var(--bg-surface);
+  --topbar-border: var(--border-default);
+  --input-bg: var(--bg-surface-2);
+  --input-border: var(--border-control);
+  --btn-secondary-bg: var(--bg-surface-2);
+  --btn-secondary-hover: var(--bg-surface-3);
+}
+

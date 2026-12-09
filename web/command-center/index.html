@@ -1,89 +1,177 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Smart ATCS Banyumas: Command Center</title>
+  <title>SMART ATCS BANYUMAS // Cybernetic Traffic HUD</title>
 
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230f294a'/%3E%3Crect y='28' width='32' height='4' fill='%23eab308'/%3E%3Cpath d='M7 11l14 4-2.2 6.8L5 17.8 7 11z' fill='%23eab308'/%3E%3Cpath d='M6 8.5l16.5 4.5-.8 2.2L5.3 10.7 6 8.5z' fill='%23ffffff'/%3E%3Ccircle cx='22.2' cy='18.8' r='2.6' fill='%23ffffff' stroke='%230f294a' stroke-width='1.2'/%3E%3Cpath d='M10 19.5V24h5' fill='none' stroke='%23cbd5e1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("atcs_theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.dataset.theme = t;
+        }
+      } catch (e) {}
+    })();
+  </script>
+
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='0,0 26,0 32,6 32,32 6,32 0,26' fill='%230D111C'/%3E%3Crect y='28' width='32' height='4' fill='%23FFE600'/%3E%3Cpath d='M7 11l14 4-2.2 6.8L5 17.8 7 11z' fill='%2322E5FF'/%3E%3Cpath d='M6 8.5l16.5 4.5-.8 2.2L5.3 10.7 6 8.5z' fill='%23ECF4FF'/%3E%3Ccircle cx='22.2' cy='18.8' r='2.6' fill='%23FFE600'/%3E%3C/svg%3E">
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
         rel="stylesheet" media="print" onload="this.media='all'">
   <noscript>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Chakra+Petch:wght@600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   </noscript>
 
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
         crossorigin="">
-  <!-- ?v= busts the browser cache on each edit; bump it when css/js changes -->
-  <link rel="stylesheet" href="css/style.css?v=17">
+  <link rel="stylesheet" href="css/tokens.css?v=20">
+  <link rel="stylesheet" href="css/style.css?v=20">
 </head>
 <body>
+  <a class="skip-link" href="#main-stage">Lewati ke konten utama</a>
 
   <header class="topbar">
     <div class="brand">
       <div class="brand-emblem" aria-hidden="true">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M3 6.5L18.5 10.6L17.8 12.6L2.4 8.5L3 6.5Z" fill="currentColor"/>
           <path d="M4.2 9.4L17 12.8L15.1 18.2L3.2 15C2.5 14.8 2.1 14 2.3 13.3L3.4 10C3.5 9.5 3.9 9.3 4.2 9.4Z" fill="currentColor"/>
           <circle cx="18.3" cy="15.8" r="2.7" fill="currentColor"/>
-          <circle cx="18.3" cy="15.8" r="1.2" fill="#eab308"/>
+          <circle cx="18.3" cy="15.8" r="1.2" fill="#FFE600"/>
           <path d="M7.5 16.5V20.5H12.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <circle cx="13.2" cy="13.8" r="0.9" fill="#eab308"/>
         </svg>
       </div>
       <div class="brand-text">
-        <div class="brand-title-row">
-          <h1>SMART ATCS BANYUMAS</h1>
-          <span class="live-badge" id="live-badge">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span id="live-badge-text">COMMAND CENTER - LIVE</span>
-          </span>
-        </div>
-        <span class="brand-sub">DINAS PERHUBUNGAN KAB. BANYUMAS</span>
+        <h1>SMART ATCS BANYUMAS</h1>
+        <span class="brand-sub">NETRUNNER TRAFFIC HUD // DISHUB BANYUMAS</span>
       </div>
     </div>
 
+    <nav class="bridge-nav" aria-label="Mode tampilan utama">
+      <button type="button" class="bridge-btn is-active" id="nav-map-btn" aria-current="page">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/>
+          <line x1="9" y1="3" x2="9" y2="18"/>
+          <line x1="15" y1="6" x2="15" y2="21"/>
+        </svg>
+        <span>PETA TAKTIS</span>
+      </button>
+      <button type="button" class="bridge-btn" id="nav-count-btn">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M23 7l-7 5 7 5V7z"/>
+          <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+        </svg>
+        <span>COCKPIT CCTV</span>
+      </button>
+      <button type="button" class="bridge-btn" id="nav-crud-btn">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span>KELOLA NODE</span>
+      </button>
+    </nav>
+
     <div class="topbar-right">
+      <span class="live-badge" id="live-badge">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="live-badge-text">COMMAND CENTER - LIVE</span>
+      </span>
       <div class="clock-widget">
         <time id="clock-time" datetime="">--:--:--</time>
         <span id="clock-date">Memuat tanggal</span>
       </div>
+      <button type="button" class="theme-toggle-btn" id="theme-toggle-btn" aria-pressed="false" aria-label="Ganti ke mode siang" title="Ganti tema (Night Grid / Daylight)">
+        <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+        <span id="theme-toggle-label">DAYLIGHT</span>
+      </button>
     </div>
   </header>
 
-  <main class="stage">
+  <main class="stage" id="main-stage">
     <div class="conn-error-banner" id="conn-error-banner" role="alert" hidden>
       <span id="conn-error-text">Koneksi backend terputus.</span>
       <button type="button" class="conn-retry-btn" id="conn-retry-btn">Coba Lagi</button>
     </div>
 
+    <!-- VIEW 1: FULL-BLEED CYBERNETIC MAP HUD -->
     <section class="view is-visible" id="view-map" aria-label="Peta sebaran simpang">
-
       <div id="map"></div>
 
-      <div class="map-filter-bar" id="map-filter-bar" role="group" aria-label="Filter status simpang">
-        <button type="button" class="filter-chip is-active" data-filter="ALL" aria-pressed="true">
-          Semua <span class="filter-count" id="filter-count-all">0</span>
-        </button>
-        <button type="button" class="filter-chip" data-filter="LANCAR" aria-pressed="false">
-          <i class="fdot st-LANCAR" aria-hidden="true"></i>Lancar <span class="filter-count" id="filter-count-lancar">0</span>
-        </button>
-        <button type="button" class="filter-chip" data-filter="CONGESTED" aria-pressed="false">
-          <i class="fdot st-PADAT" aria-hidden="true"></i><i class="fdot st-MACET" aria-hidden="true"></i>Padat / Macet <span class="filter-count" id="filter-count-congested">0</span>
-        </button>
-        <span class="filter-sep" aria-hidden="true"></span>
-        <button type="button" class="btn-manage-nodes" id="btn-manage-nodes" title="Tambah, ubah, atau hapus simpang CCTV">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 5v14M5 12h14"/>
-          </svg>
-          <span>Kelola Simpang</span>
-        </button>
+      <!-- Top-Left HUD Filter & Search Pod -->
+      <div class="hud-top-left">
+        <div class="hud-search-row">
+          <label class="sr-only" for="node-search">Cari nama simpang</label>
+          <div class="menu-search-box">
+            <svg class="menu-search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"/>
+              <path d="M21 21l-4.35-4.35"/>
+            </svg>
+            <input type="search" id="node-search" placeholder="SCAN NODE / ID..." autocomplete="off">
+            <button type="button" class="menu-search-clear" id="node-search-clear" aria-label="Hapus pencarian" hidden>&times;</button>
+          </div>
+          <button type="button" class="hud-icon-btn" id="btn-fit-map" title="Fokus peta ke semua simpang" aria-label="Reset posisi peta">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+            </svg>
+          </button>
+          <button type="button" class="hud-action-btn" id="btn-add-node-quick" title="Tambah simpang baru">+ NODE</button>
+        </div>
+
+        <div class="hud-filter-row" id="map-filter-bar" role="group" aria-label="Filter status simpang">
+          <button type="button" class="filter-chip is-active" data-filter="ALL" aria-pressed="true">
+            <span>ALL</span><span class="filter-count" id="filter-count-all">0</span>
+          </button>
+          <button type="button" class="filter-chip" data-filter="LANCAR" aria-pressed="false">
+            <i class="fdot st-LANCAR" aria-hidden="true"></i>
+            <span>LANCAR</span><span class="filter-count" id="filter-count-lancar">0</span>
+          </button>
+          <button type="button" class="filter-chip" data-filter="CONGESTED" aria-pressed="false">
+            <i class="fdot st-PADAT" aria-hidden="true"></i>
+            <span>PADAT</span><span class="filter-count" id="filter-count-congested">0</span>
+          </button>
+          <button type="button" class="filter-chip" data-filter="OFFLINE" aria-pressed="false">
+            <i class="fdot st-OFFLINE" aria-hidden="true"></i>
+            <span>OFFLINE</span><span class="filter-count" id="filter-count-offline">0</span>
+          </button>
+        </div>
       </div>
 
+      <!-- Top-Right Telemetry Readout Pod -->
+      <section class="hud-top-right" aria-label="Ringkasan jaringan lalu lintas">
+        <div class="hud-pod-head">
+          <span class="hud-code">GRID // TELEMETRY</span>
+          <span class="hud-online-tag">AKTIF <strong id="total-simpang">0 / 0</strong></span>
+        </div>
+        <div class="hud-pod-stats">
+          <div class="hud-hero-stat">
+            <span class="hud-label">TOTAL VOLUME</span>
+            <strong class="hud-hero-val" id="total-kendaraan">0</strong>
+          </div>
+          <div class="hud-mini-grid">
+            <div class="hud-mini"><span><i class="dot-motor" aria-hidden="true"></i>MTR</span><b id="net-motor">0</b></div>
+            <div class="hud-mini"><span><i class="dot-mobil" aria-hidden="true"></i>MBL</span><b id="net-mobil">0</b></div>
+            <div class="hud-mini"><span><i class="dot-truk" aria-hidden="true"></i>TRK</span><b id="net-truk">0</b></div>
+          </div>
+        </div>
+        <div class="class-split" aria-label="Sebaran kelas kendaraan jaringan">
+          <span class="class-seg seg-motor" id="class-split-motor" data-count="0" title="Motor"></span>
+          <span class="class-seg seg-mobil" id="class-split-mobil" data-count="0" title="Mobil"></span>
+          <span class="class-seg seg-truk" id="class-split-truk" data-count="0" title="Truk/Bus"></span>
+        </div>
+      </section>
+
+      <!-- Map Pick Banner -->
       <div class="map-pick-banner" id="map-pick-banner" role="status" aria-live="polite" hidden>
         <div class="pick-banner-text">
           <span class="pick-banner-dot" aria-hidden="true"></span>
@@ -96,6 +184,7 @@
         </div>
       </div>
 
+      <!-- Marker Hover Preview -->
       <div class="marker-hover-popup" id="marker-hover-popup" role="tooltip" aria-hidden="true" hidden>
         <div class="hover-head">
           <strong class="hover-name" id="hover-node-name">-</strong>
@@ -120,95 +209,195 @@
         </div>
       </div>
 
-      <div class="map-legend" aria-label="Keterangan status lalu lintas">
-        <span class="legend-item st-LANCAR"><i></i>Lancar</span>
-        <span class="legend-item st-PADAT"><i></i>Padat</span>
-        <span class="legend-item st-MACET"><i></i>Macet</span>
-      </div>
+      <!-- Floating Reopen Deck Pill (when Bottom Deck collapsed or on Mobile) -->
+      <button type="button" class="deck-reopen-btn" id="dir-reopen-btn" aria-controls="dashboard-menu" aria-expanded="true">
+        <span>NODE CHANNEL DECK</span>
+        <span class="rail-open-count" id="rail-open-count">0</span>
+      </button>
 
-      <aside class="dashboard-menu" aria-label="Ringkasan status lalu lintas">
-        <header class="menu-head">
-          <h2>RINGKASAN SIMPANG</h2>
-          <div class="menu-head-actions">
-            <button type="button" class="menu-add-btn" id="btn-add-node-quick" title="Tambah simpang baru">+ Tambah</button>
+      <button type="button" class="mobile-deck-btn" id="rail-open-btn" aria-controls="dashboard-menu" aria-expanded="false">
+        <span>CHANNEL DECK</span>
+        <span class="rail-open-count" id="mobile-open-count">0</span>
+      </button>
+
+      <div class="rail-backdrop" id="rail-backdrop" hidden></div>
+
+      <!-- Bottom Collapsible Horizontal Node Deck -->
+      <aside class="hud-node-deck" id="dashboard-menu" aria-label="Daftar channel simpang">
+        <header class="deck-bar-head">
+          <div class="deck-bar-left">
+            <span class="deck-tag">SYS // CHANNELS</span>
+            <h2>NODE CHANNEL DECK</h2>
             <span class="menu-count" id="menu-count">0 titik</span>
           </div>
+          <div class="deck-bar-right">
+            <div class="map-legend" aria-label="Keterangan status lalu lintas">
+              <span class="legend-item st-LANCAR"><i aria-hidden="true"></i>Lancar</span>
+              <span class="legend-item st-PADAT"><i aria-hidden="true"></i>Padat</span>
+              <span class="legend-item st-MACET"><i aria-hidden="true"></i>Macet</span>
+              <span class="legend-item st-OFFLINE"><i aria-hidden="true"></i>Offline</span>
+            </div>
+            <button type="button" class="btn-manage-nodes" id="btn-manage-nodes" title="Tambah, ubah, atau hapus simpang CCTV">Kelola Simpang</button>
+            <button type="button" class="rail-close-btn" id="rail-close-btn" aria-label="Sembunyikan panel node" title="Sembunyikan panel">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 9l6 6 6-6"/>
+              </svg>
+            </button>
+          </div>
         </header>
-
-        <div class="menu-total">
-          <div class="total-item">
-            <span>Total Kendaraan</span>
-            <strong id="total-kendaraan">0</strong>
-          </div>
-          <div class="total-item">
-            <span>Simpang Terpantau</span>
-            <strong id="total-simpang">0</strong>
-          </div>
-        </div>
-
-        <div class="class-split-wrap">
-          <div class="class-split" aria-label="Sebaran kelas kendaraan jaringan">
-            <span class="class-seg seg-motor" id="class-split-motor" title="Motor"></span>
-            <span class="class-seg seg-mobil" id="class-split-mobil" title="Mobil"></span>
-            <span class="class-seg seg-truk" id="class-split-truk" title="Truk/Bus"></span>
-          </div>
-          <div class="class-split-key" aria-hidden="true">
-            <span><i class="dot-motor"></i>Motor</span>
-            <span><i class="dot-mobil"></i>Mobil</span>
-            <span><i class="dot-truk"></i>Truk/Bus</span>
-          </div>
-        </div>
-
-        <div class="menu-list-head" aria-hidden="true">
-          <span>TITIK CCTV AKTIF</span>
-          <span>VOLUME</span>
-        </div>
 
         <ul class="menu-list" id="menu-list">
           <li class="menu-empty">Memuat data simpang...</li>
         </ul>
-
-        <p class="menu-hint">Pilih simpang pada kartu atau peta untuk membuka analitik CCTV.</p>
       </aside>
-
     </section>
 
+    <!-- VIEW 2: 3-COLUMN CYBERNETIC TACTICAL COCKPIT -->
     <section class="view" id="view-count" aria-label="Analitik dan hitung kendaraan">
+      <div class="cockpit-grid">
 
-      <div class="count-layout">
+        <!-- LEFT COLUMN: Channel Switcher + Operational KPI + Directions -->
+        <aside class="cockpit-left" aria-label="Saluran kamera dan status operasional">
+          <div class="cockpit-back-row">
+            <button type="button" class="back-btn" id="back-btn">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 12H5M12 19l-7-7 7-7"/>
+              </svg>
+              <span>KEMBALI KE PETA</span>
+            </button>
+            <span class="cam-chip st-LANCAR" id="cam-chip">CAM 00</span>
+          </div>
 
-        <div class="count-main">
+          <section class="cockpit-block" aria-label="Pilih saluran simpang">
+            <span class="eyebrow">CHANNEL MATRIX</span>
+            <div class="cam-tabs" id="cam-tabs" role="tablist" aria-label="Pilih kamera simpang"></div>
+          </section>
 
-          <div class="viewport-header">
-            <div class="viewport-head-left">
-              <button type="button" class="back-btn" id="back-btn">
-                <span aria-hidden="true">&larr;</span>
-                <span>Kembali ke Peta</span>
-              </button>
-              <span class="viewport-sep" aria-hidden="true"></span>
+          <section class="cockpit-block" aria-label="Ringkasan rata-rata, puncak, dan okupansi">
+            <span class="eyebrow">TELEMETRI OPERASIONAL</span>
+            <div class="kpi-strip">
+              <div class="kpi-cell">
+                <span class="kpi-label">RATA-RATA / JAM</span>
+                <strong class="kpi-val" id="avg-hour">0</strong>
+                <small id="avg-basis" class="stat-sub">menunggu data sesi...</small>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">PUNCAK</span>
+                <strong class="kpi-val" id="peak-hour">0</strong>
+                <small class="stat-sub">okupansi (%)</small>
+              </div>
+            </div>
+
+            <div class="gauge st-LANCAR" id="gauge">
+              <div class="occ-head">
+                <span class="kpi-label">OKUPANSI JALAN</span>
+                <div class="occ-row">
+                  <strong class="kpi-val" id="occ-value">0%</strong>
+                  <span class="gauge-status occ-badge st-LANCAR" id="gauge-status">
+                    <span class="gauge-dot" aria-hidden="true"></span>
+                    <span id="occ-label">LANCAR</span>
+                  </span>
+                </div>
+              </div>
+              <div class="occ-track" aria-hidden="true">
+                <div class="gauge-fill" id="gauge-fill"></div>
+              </div>
+              <p class="gauge-note" id="occ-note">Menunggu data deteksi.</p>
+            </div>
+          </section>
+
+          <section class="cockpit-block dir-summary-card" id="dir-summary-card" aria-label="Rincian volume per arah" hidden>
+            <div class="dir-summary-head">
+              <h3 class="eyebrow">RINCIAN PER ARAH</h3>
+              <span class="dir-summary-count" id="dir-summary-count"></span>
+            </div>
+            <div class="dir-summary-list" id="dir-summary-list"></div>
+          </section>
+        </aside>
+
+        <!-- CENTER STAGE: Inline Live Counters + CCTV Viewport + Command Strip + Zone Editor -->
+        <div class="cockpit-center">
+          <div class="stage-title-bar">
+            <div class="stage-title-left">
+              <span class="hud-code">FEED // LIVE</span>
               <h2 class="viewport-title" id="panel-place">-</h2>
             </div>
-            <div class="viewport-head-right" aria-label="Identitas kamera">
-              <span class="cam-chip st-LANCAR" id="cam-chip">CAM 00</span>
-            </div>
+            <p class="control-status" id="control-status" aria-live="polite"></p>
           </div>
+
+          <section class="inline-counter-strip" aria-label="Hitungan kendaraan saat ini">
+            <div class="ic-cell ic-total">
+              <span class="ic-label">TOTAL VOLUME</span>
+              <strong class="ic-val" id="sum-total">0</strong>
+            </div>
+            <div class="ic-cell">
+              <span class="ic-label"><i class="dot-motor" aria-hidden="true"></i>MOTOR <b id="pct-motor">0%</b></span>
+              <strong class="ic-val" id="count-motor">0</strong>
+            </div>
+            <div class="ic-cell">
+              <span class="ic-label"><i class="dot-mobil" aria-hidden="true"></i>MOBIL <b id="pct-mobil">0%</b></span>
+              <strong class="ic-val" id="count-mobil">0</strong>
+            </div>
+            <div class="ic-cell">
+              <span class="ic-label"><i class="dot-truk" aria-hidden="true"></i>TRUK/BUS <b id="pct-truk">0%</b></span>
+              <strong class="ic-val" id="count-truk">0</strong>
+            </div>
+            <div class="volume-split-bar" aria-hidden="true">
+              <span class="vs-seg vs-motor" id="node-split-motor" data-count="0"></span>
+              <span class="vs-seg vs-mobil" id="node-split-mobil" data-count="0"></span>
+              <span class="vs-seg vs-truk" id="node-split-truk" data-count="0"></span>
+            </div>
+          </section>
 
           <div class="video-stage" id="video-stage">
             <img class="stage-video" id="stage-video" width="1280" height="720"
-                 alt="Siaran langsung CCTV simpang" decoding="async">
+                 alt="Siaran langsung CCTV simpang" decoding="async" fetchpriority="high">
             <canvas id="zone-canvas" aria-label="Area gambar zona penghitungan"></canvas>
 
-            <div class="stream-overlay" id="stream-overlay" role="status"
-                 aria-live="polite" hidden>
+            <div class="stream-overlay" id="stream-overlay" role="status" aria-live="polite" hidden>
               <span class="stream-spinner" aria-hidden="true"></span>
               <span>Aliran CCTV terputus sementara, menyambungkan ulang...</span>
             </div>
+
+            <div class="stream-offline-state" id="stream-offline-state" role="status" aria-live="polite" hidden>
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 2l20 20"/>
+                <path d="M10.66 5H14a2 2 0 0 1 2 2v3.34l1 1L22 7v10"/>
+                <path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/>
+              </svg>
+              <strong>SIARAN VIDEO OFFLINE</strong>
+              <p>Worker kamera sedang offline atau belum mengirim frame ke server.</p>
+              <button type="button" class="stream-reload-btn" id="stream-reload-btn">Muat Ulang Stream</button>
+            </div>
+          </div>
+
+          <div class="viewport-toolbar" aria-label="Kontrol kamera">
+            <button type="button" class="control-btn" id="reset-counter-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.5M4 4v4.5h4.5"/></svg>
+              <span id="reset-counter-label">Reset Counter</span>
+            </button>
+            <button type="button" class="control-btn record-btn" id="toggle-record-btn">
+              <span class="record-dot" aria-hidden="true"></span>
+              <span>Toggle Record</span>
+            </button>
+            <button type="button" class="control-btn" id="draw-zone-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+              <span id="draw-zone-label">Edit Zona</span>
+            </button>
+            <button type="button" class="control-btn save-zone-btn" id="save-zone-btn" hidden disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2zM17 21v-8H7v8M7 3v5h8"/></svg>
+              <span>Simpan Zona</span>
+            </button>
+            <button type="button" class="control-btn" id="fullscreen-btn" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+              <span id="fullscreen-label">Layar Penuh</span>
+            </button>
           </div>
 
           <div class="zone-editor-panel" id="zone-editor-panel" hidden>
             <div class="ze-head">
               <div class="ze-head-left">
-                <span class="ze-title">EDITOR ZONA &amp; ARAH</span>
+                <span class="ze-title">Editor Zona &amp; Arah</span>
                 <span class="ze-canvas-hint" id="ze-canvas-hint">Klik kanvas untuk menambah titik, seret titik sudut untuk menggeser.</span>
               </div>
               <button type="button" class="ze-add-btn" id="ze-add-btn">+ Tambah Zona</button>
@@ -217,12 +406,12 @@
               <ul class="ze-list" id="ze-zone-list" aria-label="Daftar zona penghitungan"></ul>
               <div class="ze-props">
                 <div class="ze-fields">
-                  <label class="ze-field">
-                    <span>Nama Arah / Zona</span>
+                  <div class="ze-field">
+                    <label for="ze-name-input">Nama Arah / Zona</label>
                     <input type="text" id="ze-name-input" maxlength="60" placeholder="misal: Arah ke Alun-Alun">
-                  </label>
-                  <label class="ze-field">
-                    <span>Arah Gerak</span>
+                  </div>
+                  <div class="ze-field">
+                    <label for="ze-dir-select">Arah Gerak</label>
                     <select id="ze-dir-select">
                       <option value="all">Semua Arah</option>
                       <option value="down">Mendekat ke Kamera (Bawah)</option>
@@ -230,7 +419,7 @@
                       <option value="left">Bergerak ke Kiri</option>
                       <option value="right">Bergerak ke Kanan</option>
                     </select>
-                  </label>
+                  </div>
                 </div>
                 <div class="ze-bottom-row">
                   <div class="ze-color-wrap">
@@ -252,120 +441,39 @@
               </div>
             </div>
           </div>
-
-          <div class="viewport-toolbar" aria-label="Kontrol kamera">
-            <button type="button" class="control-btn" id="reset-counter-btn">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.5M4 4v4.5h4.5"/></svg>
-              Reset Counter
-            </button>
-            <button type="button" class="control-btn record-btn" id="toggle-record-btn">
-              <span class="record-dot" aria-hidden="true"></span>
-              Toggle Record
-            </button>
-            <button type="button" class="control-btn" id="draw-zone-btn">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
-              <span id="draw-zone-label">Edit Zona</span>
-            </button>
-            <button type="button" class="control-btn save-zone-btn" id="save-zone-btn" hidden disabled>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2zM17 21v-8H7v8M7 3v5h8"/></svg>
-              Simpan Zona
-            </button>
-            <p class="control-status" id="control-status" aria-live="polite"></p>
-          </div>
-
         </div>
 
-        <aside class="analytics" aria-label="Panel analitik">
-
-          <section class="metric-grid" aria-label="Hitungan kendaraan saat ini">
-            <article class="metric-cell mc-total">
-              <span class="metric-label">TOTAL</span>
-              <strong class="metric-val" id="sum-total">0</strong>
-            </article>
-            <article class="metric-cell mc-motor">
-              <span class="metric-label">MOTOR</span>
-              <strong class="metric-val" id="count-motor">0</strong>
-            </article>
-            <article class="metric-cell mc-mobil">
-              <span class="metric-label">MOBIL</span>
-              <strong class="metric-val" id="count-mobil">0</strong>
-            </article>
-            <article class="metric-cell mc-truk">
-              <span class="metric-label">TRUK/BUS</span>
-              <strong class="metric-val" id="count-truk">0</strong>
-            </article>
-          </section>
-
-          <section class="kpi-card" aria-label="Ringkasan rata-rata, puncak, dan okupansi">
-            <div class="kpi-strip">
-              <div class="kpi-cell">
-                <span class="kpi-label">RATA-RATA / JAM</span>
-                <strong class="kpi-val" id="avg-hour">0</strong>
-                <small id="avg-basis" class="stat-sub">menunggu data sesi...</small>
-              </div>
-              <div class="kpi-cell">
-                <span class="kpi-label">PUNCAK</span>
-                <strong class="kpi-val" id="peak-hour">0</strong>
-                <small class="stat-sub">tercatat</small>
-              </div>
-              <div class="kpi-cell kpi-occ">
-                <div class="gauge st-LANCAR" id="gauge">
-                  <span class="kpi-label">OKUPANSI</span>
-                  <div class="occ-row">
-                    <strong class="kpi-val" id="occ-value">0%</strong>
-                    <span class="gauge-status occ-badge st-LANCAR" id="gauge-status">
-                      <span class="gauge-dot"></span>
-                      <span id="occ-label">LANCAR</span>
-                    </span>
-                  </div>
-                  <div class="occ-track" aria-hidden="true">
-                    <div class="gauge-fill" id="gauge-fill"></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <p class="gauge-note" id="occ-note">Menunggu data deteksi.</p>
-          </section>
-
-          <section class="dir-summary-card" id="dir-summary-card" aria-label="Rincian volume per arah" hidden>
-            <div class="dir-summary-head">
-              <p class="eyebrow">RINCIAN PER ARAH</p>
-              <span class="dir-summary-count" id="dir-summary-count"></span>
-            </div>
-            <div class="dir-summary-list" id="dir-summary-list"></div>
-          </section>
-
-          <section class="panel-block panel-hourly" aria-label="Statistik per jam">
-            <div class="panel-head">
-              <p class="eyebrow">STATISTIK PER JAM</p>
-              <div class="panel-actions">
-                <button id="btn-date-picker" class="btn-date-picker" type="button"
-                        aria-expanded="false" aria-haspopup="dialog"
-                        title="Pilih tanggal riwayat statistik">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none"
-                       stroke="currentColor" stroke-width="2"
-                       stroke-linecap="round" stroke-linejoin="round"
-                       aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2"/>
-                    <line x1="16" y1="2" x2="16" y2="6"/>
-                    <line x1="8" y1="2" x2="8" y2="6"/>
-                    <line x1="3" y1="10" x2="21" y2="10"/>
-                  </svg>
-                  <span id="date-picker-label">Hari Ini</span>
-                </button>
-                <button id="btn-export-csv" class="btn-export-csv" type="button"
-                        title="Unduh laporan lalu lintas harian (CSV)">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none"
-                       stroke="currentColor" stroke-width="2"
-                       stroke-linecap="round" stroke-linejoin="round"
-                       aria-hidden="true">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                    <polyline points="7 10 12 15 17 10"/>
-                    <line x1="12" y1="15" x2="12" y2="3"/>
-                  </svg>
-                  <span>Export CSV</span>
-                </button>
-              </div>
+        <!-- RIGHT COLUMN: Temporal Analytics, Calendar & 15m Detail -->
+        <aside class="cockpit-right" aria-label="Statistik historis dan rincian 15 menit">
+          <div class="temporal-head">
+            <h3 class="eyebrow">VOLUME PER JAM &amp; ARSIP</h3>
+            <div class="panel-actions">
+              <button id="btn-date-picker" class="btn-date-picker" type="button"
+                      aria-expanded="false" aria-haspopup="dialog"
+                      title="Pilih tanggal riwayat statistik">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none"
+                     stroke="currentColor" stroke-width="2"
+                     stroke-linecap="round" stroke-linejoin="round"
+                     aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="18" rx="2" ry="2"/>
+                  <line x1="16" y1="2" x2="16" y2="6"/>
+                  <line x1="8" y1="2" x2="8" y2="6"/>
+                  <line x1="3" y1="10" x2="21" y2="10"/>
+                </svg>
+                <span id="date-picker-label">Hari Ini</span>
+              </button>
+              <button id="btn-export-csv" class="btn-export-csv" type="button"
+                      title="Unduh laporan lalu lintas harian (CSV)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none"
+                     stroke="currentColor" stroke-width="2"
+                     stroke-linecap="round" stroke-linejoin="round"
+                     aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                <span>Export CSV</span>
+              </button>
             </div>
 
             <div id="cal-popover" class="cal-popover" role="dialog"
@@ -383,59 +491,64 @@
               </div>
               <div id="cal-grid" class="cal-grid"></div>
             </div>
+          </div>
 
-            <div class="chart-meta">
-              <p class="col-sub" id="chart-sub">24 jam (00:00 - 23:00 WIB)</p>
-              <ul class="chart-legend" aria-label="Keterangan warna kelas kendaraan">
-                <li><i class="dot-motor"></i>Motor</li>
-                <li><i class="dot-mobil"></i>Mobil</li>
-                <li><i class="dot-truk"></i>Truk/Bus</li>
-              </ul>
+          <div class="chart-meta">
+            <p class="col-sub" id="chart-sub">24 jam (00:00 - 23:00 WIB)</p>
+            <ul class="chart-legend" aria-label="Keterangan warna kelas kendaraan">
+              <li><i class="dot-motor" aria-hidden="true"></i>Motor</li>
+              <li><i class="dot-mobil" aria-hidden="true"></i>Mobil</li>
+              <li><i class="dot-truk" aria-hidden="true"></i>Truk/Bus</li>
+            </ul>
+          </div>
+
+          <div class="chart-stage">
+            <div class="chart-y-axis" aria-hidden="true">
+              <span id="chart-y-max">0</span>
+              <span id="chart-y-mid">0</span>
+              <span>0</span>
             </div>
-
-            <div class="chart-wrap">
-              <div class="chart-grid" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </div>
-              <div class="chart" id="chart" role="group"
-                   aria-label="Diagram batang bertumpuk jumlah kendaraan per jam"></div>
-            </div>
-            <p class="chart-axis" id="chart-axis" aria-hidden="true"></p>
-
-            <div class="slot-detail" id="slot-detail">
-              <div class="slot-detail-head">
-                <span class="slot-detail-title">DETAIL PER 15 MENIT</span>
-                <div class="slot-filters">
-                  <select id="slot-dir-select" class="slot-dir-select"
-                          aria-label="Filter arah untuk rincian 15 menit">
-                    <option value="">Semua Arah</option>
-                  </select>
-                  <select id="slot-hour-select" class="slot-hour-select"
-                          aria-label="Pilih jam untuk rincian 15 menit"></select>
+            <div class="chart-main">
+              <div class="chart-wrap">
+                <div class="chart-grid" aria-hidden="true">
+                  <span></span><span></span><span></span>
                 </div>
+                <div class="chart" id="chart" role="group"
+                     aria-label="Diagram batang bertumpuk jumlah kendaraan per jam"></div>
               </div>
-              <table class="slot-table" aria-label="Rincian kendaraan per 15 menit">
-                <thead>
-                  <tr>
-                    <th>Interval</th>
-                    <th>Motor</th>
-                    <th>Mobil</th>
-                    <th>Truk/Bus</th>
-                    <th>Total</th>
-                  </tr>
-                </thead>
-                <tbody id="slot-detail-body"></tbody>
-                <tfoot id="slot-detail-foot"></tfoot>
-              </table>
+              <p class="chart-axis" id="chart-axis" aria-hidden="true"></p>
             </div>
-          </section>
+          </div>
 
+          <div class="slot-detail" id="slot-detail">
+            <div class="slot-detail-head">
+              <span class="eyebrow">DETAIL PER 15 MENIT</span>
+              <div class="slot-filters">
+                <select id="slot-dir-select" class="slot-dir-select"
+                        aria-label="Filter arah untuk rincian 15 menit">
+                  <option value="">Semua Arah</option>
+                </select>
+                <select id="slot-hour-select" class="slot-hour-select"
+                        aria-label="Pilih jam untuk rincian 15 menit"></select>
+              </div>
+            </div>
+            <table class="slot-table" aria-label="Rincian kendaraan per 15 menit">
+              <thead>
+                <tr>
+                  <th>Interval</th>
+                  <th>Motor</th>
+                  <th>Mobil</th>
+                  <th>Truk/Bus</th>
+                  <th>Total</th>
+                </tr>
+              </thead>
+              <tbody id="slot-detail-body"></tbody>
+              <tfoot id="slot-detail-foot"></tfoot>
+            </table>
+          </div>
         </aside>
-
       </div>
-
     </section>
-
   </main>
 
   <div class="crud-modal" id="node-crud-modal" role="dialog" aria-modal="true" aria-labelledby="crud-modal-title" hidden>
@@ -461,20 +574,20 @@
             <span class="crud-mode-pill" id="crud-mode-pill">BARU</span>
           </div>
           <div class="crud-row-2">
-            <label class="crud-field">
-              <span>Nama Simpang *</span>
+            <div class="crud-field">
+              <label for="crud-nama">Nama Simpang *</label>
               <input type="text" id="crud-nama" required placeholder="cth. Simpang Karanglewas">
-            </label>
-            <label class="crud-field">
-              <span>ID Node (opsional)</span>
+            </div>
+            <div class="crud-field">
+              <label for="crud-id">ID Node (opsional)</label>
               <input type="text" id="crud-id" placeholder="auto (node_XX)" pattern="[A-Za-z0-9_-]{1,48}">
-            </label>
+            </div>
           </div>
-          <label class="crud-field">
-            <span>URL Stream (RTSP / HLS / Device) *</span>
+          <div class="crud-field">
+            <label for="crud-source">URL Stream (RTSP / HLS / Device) *</label>
             <input type="text" id="crud-source" placeholder="rtsp://{user}:{pass}@10.26.110.xxx/h264/ch1/main/av_stream">
             <small class="crud-hint" id="crud-source-hint">Kosongkan saat edit untuk mempertahankan URL/kredensial lama.</small>
-          </label>
+          </div>
           <div class="crud-coord-header">
             <span>Koordinat Peta *</span>
             <button type="button" class="crud-pick-btn" id="crud-pick-map-btn">
@@ -486,14 +599,14 @@
             </button>
           </div>
           <div class="crud-row-2">
-            <label class="crud-field">
-              <span>Latitude</span>
+            <div class="crud-field">
+              <label for="crud-lat">Latitude</label>
               <input type="number" step="0.000001" id="crud-lat" required placeholder="-7.424500">
-            </label>
-            <label class="crud-field">
-              <span>Longitude</span>
+            </div>
+            <div class="crud-field">
+              <label for="crud-lng">Longitude</label>
               <input type="number" step="0.000001" id="crud-lng" required placeholder="109.230200">
-            </label>
+            </div>
           </div>
           <details class="crud-advanced">
             <summary>Kalibrasi Perspektif &amp; Arah (Opsional)</summary>
@@ -565,6 +678,6 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
           crossorigin="" defer></script>
-  <script src="js/app.js?v=17" defer></script>
+  <script src="js/app.js?v=20" defer></script>
 </body>
 </html>

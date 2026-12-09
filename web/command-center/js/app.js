@@ -82,16 +82,37 @@ const el = {
 
   clockTime: byId("clock-time"),
   clockDate: byId("clock-date"),
+  themeToggleBtn: byId("theme-toggle-btn"),
+  themeToggleLabel: byId("theme-toggle-label"),
+
+  navMapBtn: byId("nav-map-btn"),
+  navCountBtn: byId("nav-count-btn"),
+  navCrudBtn: byId("nav-crud-btn"),
+  railOpenBtn: byId("rail-open-btn"),
+  dirReopenBtn: byId("dir-reopen-btn"),
+  railOpenCount: byId("rail-open-count"),
+  mobileOpenCount: byId("mobile-open-count"),
+  railCloseBtn: byId("rail-close-btn"),
+  railBackdrop: byId("rail-backdrop"),
+  dashboardMenu: byId("dashboard-menu"),
+  nodeSearch: byId("node-search"),
+  nodeSearchClear: byId("node-search-clear"),
+  fitMapBtn: byId("btn-fit-map"),
+  camTabs: byId("cam-tabs"),
 
   mapFilterBar: byId("map-filter-bar"),
   filterCountAll: byId("filter-count-all"),
   filterCountLancar: byId("filter-count-lancar"),
   filterCountCongested: byId("filter-count-congested"),
+  filterCountOffline: byId("filter-count-offline"),
 
   menuCount: byId("menu-count"),
   menuList: byId("menu-list"),
   totalKendaraan: byId("total-kendaraan"),
   totalSimpang: byId("total-simpang"),
+  netMotor: byId("net-motor"),
+  netMobil: byId("net-mobil"),
+  netTruk: byId("net-truk"),
   classSplit: {
     motor: byId("class-split-motor"),
     mobil: byId("class-split-mobil"),
@@ -99,10 +120,16 @@ const el = {
   },
 
   panelPlace: byId("panel-place"),
+  videoStage: byId("video-stage"),
+  streamOfflineState: byId("stream-offline-state"),
+  streamReloadBtn: byId("stream-reload-btn"),
   resetCounterBtn: byId("reset-counter-btn"),
+  resetCounterLabel: byId("reset-counter-label"),
   toggleRecordBtn: byId("toggle-record-btn"),
   drawZoneBtn: byId("draw-zone-btn"),
   saveZoneBtn: byId("save-zone-btn"),
+  fullscreenBtn: byId("fullscreen-btn"),
+  fullscreenLabel: byId("fullscreen-label"),
   zoneEditorPanel: byId("zone-editor-panel"),
   zeCanvasHint: byId("ze-canvas-hint"),
   zeAddBtn: byId("ze-add-btn"),
@@ -123,6 +150,12 @@ const el = {
   countMotor: byId("count-motor"),
   countMobil: byId("count-mobil"),
   countTruk: byId("count-truk"),
+  pctMotor: byId("pct-motor"),
+  pctMobil: byId("pct-mobil"),
+  pctTruk: byId("pct-truk"),
+  nodeSplitMotor: byId("node-split-motor"),
+  nodeSplitMobil: byId("node-split-mobil"),
+  nodeSplitTruk: byId("node-split-truk"),
   avgHour: byId("avg-hour"),
   avgBasis: byId("avg-basis"),
   peakHour: byId("peak-hour"),
@@ -137,6 +170,8 @@ const el = {
   calGrid: byId("cal-grid"),
 
   chartSub: byId("chart-sub"),
+  chartYMax: byId("chart-y-max"),
+  chartYMid: byId("chart-y-mid"),
   chart: byId("chart"),
   chartAxis: byId("chart-axis"),
   slotDirSelect: byId("slot-dir-select"),
@@ -195,6 +230,8 @@ const markers = new Map();
 let map = null;
 let selectedId = null;
 let mapFilter = "ALL";
+let searchQuery = "";
+let resetConfirmTimer = null;
 let lastEscapeAt = 0;
 let initialLoaded = false;
 let backendError = null;
@@ -265,7 +302,11 @@ function renderStreamHealth() {
   const meta = STREAM_BADGE[status] || STREAM_BADGE.OFFLINE;
   el.liveBadge.className = "live-badge" + (meta.cls ? " " + meta.cls : "");
   el.liveBadgeText.textContent = meta.text;
-  el.streamOverlay.hidden = status !== "RECONNECTING";
+  if (el.streamOverlay) el.streamOverlay.hidden = status !== "RECONNECTING";
+  if (el.streamOfflineState) {
+    const showOffline = Boolean(selectedId && status === "OFFLINE" && !zoneDraw.active);
+    el.streamOfflineState.hidden = !showOffline;
+  }
 }
 
 function rawStatus(node) {
@@ -277,10 +318,16 @@ function stClass(node) {
 }
 
 function matchesMapFilter(node) {
+  const q = searchQuery.trim().toLowerCase();
+  if (q) {
+    const hay = ((node.nama || "") + " " + (node.id || "")).toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
   if (mapFilter === "ALL") return true;
   const st = rawStatus(node);
   if (mapFilter === "LANCAR") return st === "LANCAR";
   if (mapFilter === "CONGESTED") return st === "PADAT" || st === "MACET";
+  if (mapFilter === "OFFLINE") return st === "OFFLINE";
   return true;
 }
 
@@ -473,18 +520,53 @@ function upsertMarkers() {
   });
 }
 
+function setMapFilter(nextFilter) {
+  mapFilter = nextFilter || "ALL";
+  if (!el.mapFilterBar) return;
+  el.mapFilterBar.querySelectorAll(".filter-chip").forEach((chip) => {
+    const active = chip.dataset.filter === mapFilter;
+    chip.classList.toggle("is-active", active);
+    chip.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
 if (el.mapFilterBar) {
   el.mapFilterBar.addEventListener("click", (event) => {
     const btn = event.target.closest(".filter-chip");
     if (!btn || !btn.dataset.filter) return;
-    mapFilter = btn.dataset.filter;
-    el.mapFilterBar.querySelectorAll(".filter-chip").forEach((chip) => {
-      const active = chip.dataset.filter === mapFilter;
-      chip.classList.toggle("is-active", active);
-      chip.setAttribute("aria-pressed", active ? "true" : "false");
-    });
+    setMapFilter(btn.dataset.filter);
     upsertMarkers();
     renderMenu();
+  });
+}
+
+function renderCamTabs() {
+  if (!el.camTabs) return;
+  const list = [...nodes.values()];
+  el.camTabs.innerHTML = list.map((node, idx) => {
+    const st = rawStatus(node);
+    const active = node.id === selectedId;
+    const vol = total(node);
+    const chCode = "CH-" + String(idx + 1).padStart(2, "0");
+    return (
+      '<button type="button" role="tab" class="cam-tab' + (active ? " is-active" : "") + '"' +
+      ' data-id="' + escapeHtml(node.id) + '" data-status="' + st + '"' +
+      ' aria-selected="' + (active ? "true" : "false") + '">' +
+        '<span class="cam-tab-dot" aria-hidden="true"></span>' +
+        '<span>' + chCode + " " + escapeHtml(node.nama || node.id) + "</span>" +
+        '<span class="cam-tab-count">' + fmtNum(vol) + "</span>" +
+      "</button>"
+    );
+  }).join("");
+}
+
+if (el.camTabs) {
+  el.camTabs.addEventListener("click", (event) => {
+    const tab = event.target.closest(".cam-tab");
+    if (!tab || !tab.dataset.id) return;
+    if (tab.dataset.id !== selectedId) {
+      openCounting(tab.dataset.id);
+    }
   });
 }
 
@@ -494,27 +576,37 @@ function renderMenu() {
   const sumMotor = list.reduce((sum, node) => sum + (Number(node.motor) || 0), 0);
   const sumMobil = list.reduce((sum, node) => sum + (Number(node.mobil) || 0), 0);
   const sumTruk = list.reduce((sum, node) => sum + (Number(node.truk) || 0), 0);
+  const onlineCnt = list.filter((n) => n.online).length;
 
   el.totalKendaraan.textContent = fmtNum(grand);
-  el.totalSimpang.textContent = list.length;
+  el.totalSimpang.textContent = onlineCnt + " / " + list.length;
   el.menuCount.textContent = list.length + " titik";
+  if (el.railOpenCount) el.railOpenCount.textContent = list.length;
+  if (el.mobileOpenCount) el.mobileOpenCount.textContent = list.length;
+  if (el.netMotor) el.netMotor.textContent = fmtNum(sumMotor);
+  if (el.netMobil) el.netMobil.textContent = fmtNum(sumMobil);
+  if (el.netTruk) el.netTruk.textContent = fmtNum(sumTruk);
 
   const lancarCnt = list.filter((n) => rawStatus(n) === "LANCAR").length;
   const congestedCnt = list.filter((n) => {
     const st = rawStatus(n);
     return st === "PADAT" || st === "MACET";
   }).length;
+  const offlineCnt = list.filter((n) => rawStatus(n) === "OFFLINE").length;
   if (el.filterCountAll) el.filterCountAll.textContent = list.length;
   if (el.filterCountLancar) el.filterCountLancar.textContent = lancarCnt;
   if (el.filterCountCongested) el.filterCountCongested.textContent = congestedCnt;
+  if (el.filterCountOffline) el.filterCountOffline.textContent = offlineCnt;
 
   const classMap = { motor: sumMotor, mobil: sumMobil, truk: sumTruk };
   ["motor", "mobil", "truk"].forEach((k) => {
     const seg = el.classSplit[k];
     if (!seg) return;
     seg.dataset.count = classMap[k];
-    seg.style.flexGrow = classMap[k] || 0.001;
+    seg.style.flexGrow = classMap[k] || 0;
   });
+
+  renderCamTabs();
 
   if (!initialLoaded && !list.length) {
     el.menuList.innerHTML = '<li class="menu-empty">Memuat data simpang...</li>';
@@ -533,7 +625,9 @@ function renderMenu() {
 
   const visible = list.filter(matchesMapFilter);
   if (!visible.length) {
-    el.menuList.innerHTML = '<li class="menu-empty">Tidak ada simpang sesuai filter.</li>';
+    el.menuList.innerHTML =
+      '<li class="menu-empty"><div>Tidak ada simpang sesuai filter atau pencarian.</div>' +
+      '<button type="button" class="menu-retry-btn" data-action="reset-filter">Reset Filter</button></li>';
     return;
   }
 
@@ -545,37 +639,26 @@ function renderMenu() {
     const m = Number(node.motor) || 0;
     const c = Number(node.mobil) || 0;
     const t = Number(node.truk) || 0;
-    const denom = vol || 1;
-    const pm = vol ? (m / denom) * 100 : 33.4;
-    const pc = vol ? (c / denom) * 100 : 33.3;
-    const pt = vol ? (t / denom) * 100 : 33.3;
 
     return (
       '<li><button type="button" class="menu-item" data-id="' + node.id +
       '" data-status="' + st + '">' +
-        '<div class="menu-card-top">' +
-          '<span class="menu-title-group">' +
-            '<span class="menu-dot"></span>' +
+        '<div class="roster-main">' +
+          '<div class="roster-title-row">' +
+            '<span class="menu-dot" aria-hidden="true"></span>' +
             '<span class="menu-name">' + escapeHtml(node.nama) + "</span>" +
+          "</div>" +
+          '<div class="roster-sub">' +
+            '<span class="roster-id">' + escapeHtml(node.id) + "</span>" +
+            '<span>Mtr ' + fmtNum(m) + " / Mbl " + fmtNum(c) + " / Trk " + fmtNum(t) + "</span>" +
+          "</div>" +
+        "</div>" +
+        '<div class="roster-right">' +
+          '<span class="menu-val">' + fmtNum(vol) + "</span>" +
+          '<span class="roster-meta-right">' +
+            '<span class="menu-occ">' + occ + "%</span>" +
+            '<span class="status-pill ' + cls + '">' + st + "</span>" +
           "</span>" +
-          '<span class="status-pill ' + cls + '">' + st + "</span>" +
-        "</div>" +
-        '<div class="menu-card-mid">' +
-          '<span class="menu-vol-wrap">' +
-            '<span class="menu-val">' + fmtNum(vol) + "</span>" +
-            '<span class="menu-unit">kendaraan</span>' +
-          "</span>" +
-          '<span class="menu-occ">Okupansi ' + occ + "%</span>" +
-        "</div>" +
-        '<div class="menu-class-bar" aria-hidden="true">' +
-          '<i class="cb-motor" style="width:' + pm.toFixed(1) + '%"></i>' +
-          '<i class="cb-mobil" style="width:' + pc.toFixed(1) + '%"></i>' +
-          '<i class="cb-truk" style="width:' + pt.toFixed(1) + '%"></i>' +
-        "</div>" +
-        '<div class="menu-breakdown">' +
-          '<span><i class="bd-motor"></i>' + fmtNum(m) + " Mtr</span>" +
-          '<span><i class="bd-mobil"></i>' + fmtNum(c) + " Mbl</span>" +
-          '<span><i class="bd-truk"></i>' + fmtNum(t) + " Trk</span>" +
         "</div>" +
       "</button></li>"
     );
@@ -588,8 +671,21 @@ el.menuList.addEventListener("click", (event) => {
     retryConnection();
     return;
   }
+  const resetFilterBtn = event.target.closest('[data-action="reset-filter"]');
+  if (resetFilterBtn) {
+    searchQuery = "";
+    if (el.nodeSearch) el.nodeSearch.value = "";
+    if (el.nodeSearchClear) el.nodeSearchClear.hidden = true;
+    setMapFilter("ALL");
+    upsertMarkers();
+    renderMenu();
+    return;
+  }
   const item = event.target.closest(".menu-item");
-  if (item) openCounting(item.dataset.id);
+  if (item) {
+    setMobileRailOpen(false);
+    openCounting(item.dataset.id);
+  }
 });
 
 function showView(which) {
@@ -597,6 +693,17 @@ function showView(which) {
 
   el.viewMap.classList.toggle("is-visible", !toCounting);
   el.viewCount.classList.toggle("is-visible", toCounting);
+
+  if (el.navMapBtn) {
+    el.navMapBtn.classList.toggle("is-active", !toCounting);
+    if (!toCounting) el.navMapBtn.setAttribute("aria-current", "page");
+    else el.navMapBtn.removeAttribute("aria-current");
+  }
+  if (el.navCountBtn) {
+    el.navCountBtn.classList.toggle("is-active", toCounting);
+    if (toCounting) el.navCountBtn.setAttribute("aria-current", "page");
+    else el.navCountBtn.removeAttribute("aria-current");
+  }
 
   if (!toCounting) {
     cancelZoneDraw();
@@ -682,8 +789,53 @@ async function sendControl(action) {
   }
 }
 
-el.resetCounterBtn.addEventListener("click", () => sendControl("reset"));
+function clearResetArm() {
+  if (resetConfirmTimer) {
+    clearTimeout(resetConfirmTimer);
+    resetConfirmTimer = null;
+  }
+  if (el.resetCounterBtn) el.resetCounterBtn.classList.remove("is-armed");
+  if (el.resetCounterLabel) el.resetCounterLabel.textContent = "Reset Counter";
+}
+
+el.resetCounterBtn.addEventListener("click", () => {
+  if (!el.resetCounterBtn.classList.contains("is-armed")) {
+    el.resetCounterBtn.classList.add("is-armed");
+    if (el.resetCounterLabel) el.resetCounterLabel.textContent = "Konfirmasi Reset?";
+    el.controlStatus.textContent = "Klik sekali lagi dalam 4 detik untuk mereset counter.";
+    resetConfirmTimer = setTimeout(clearResetArm, 4000);
+    return;
+  }
+  clearResetArm();
+  sendControl("reset");
+});
 el.toggleRecordBtn.addEventListener("click", () => sendControl("record"));
+
+if (el.streamReloadBtn) {
+  el.streamReloadBtn.addEventListener("click", () => {
+    if (!selectedId) return;
+    el.feed.src = API_BASE + "/video-feed/" + encodeURIComponent(selectedId) + "?t=" + Date.now();
+    setFocus(selectedId);
+    el.controlStatus.textContent = "Memuat ulang aliran video...";
+  });
+}
+
+if (el.fullscreenBtn && el.videoStage) {
+  el.fullscreenBtn.addEventListener("click", () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (el.videoStage.requestFullscreen) {
+      el.videoStage.requestFullscreen().catch(() => {});
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    const isFs = Boolean(document.fullscreenElement === el.videoStage);
+    el.fullscreenBtn.setAttribute("aria-pressed", isFs ? "true" : "false");
+    if (el.fullscreenLabel) {
+      el.fullscreenLabel.textContent = isFs ? "Keluar Penuh" : "Layar Penuh";
+    }
+  });
+}
 
 const ZONE_SWATCHES = ["#22c55e", "#38bdf8", "#eab308", "#f97316", "#a855f7", "#f43f5e"];
 const DIR_SHORT_LABELS = {
@@ -834,18 +986,18 @@ function renderZoneEditorList() {
     const displayName = String(z.name || "").trim() || "(Belum diberi nama)";
     return (
       '<li class="ze-row' + (isSel ? " is-selected" : "") + '" data-idx="' + idx + '">' +
-        '<span class="ze-row-dot" style="background:' + escapeHtml(z.color || "#eab308") + '"></span>' +
-        '<div class="ze-row-meta">' +
-          '<span class="ze-row-name">' + escapeHtml(displayName) + "</span>" +
-          '<span class="ze-row-sub">' + escapeHtml(dirLbl) + " / " + ptsCount + " titik</span>" +
-        "</div>" +
-        '<div class="ze-row-actions">' +
-          '<button type="button" class="ze-row-btn" data-action="select" data-idx="' + idx + '">' +
-            (isSel ? "Aktif" : "Pilih") +
-          "</button>" +
-          '<button type="button" class="ze-row-btn is-danger" data-action="delete" data-idx="' + idx + '"' +
-            (canDelete ? "" : " disabled") + ">Hapus</button>" +
-        "</div>" +
+      '<span class="ze-row-dot" style="background:' + escapeHtml(z.color || "#eab308") + '"></span>' +
+      '<div class="ze-row-meta">' +
+      '<span class="ze-row-name">' + escapeHtml(displayName) + "</span>" +
+      '<span class="ze-row-sub">' + escapeHtml(dirLbl) + " / " + ptsCount + " titik</span>" +
+      "</div>" +
+      '<div class="ze-row-actions">' +
+      '<button type="button" class="ze-row-btn" data-action="select" data-idx="' + idx + '">' +
+      (isSel ? "Aktif" : "Pilih") +
+      "</button>" +
+      '<button type="button" class="ze-row-btn is-danger" data-action="delete" data-idx="' + idx + '"' +
+      (canDelete ? "" : " disabled") + ">Hapus</button>" +
+      "</div>" +
       "</li>"
     );
   }).join("");
@@ -1282,6 +1434,7 @@ function openCounting(id) {
   const node = nodes.get(id);
   if (!node) return;
 
+  clearResetArm();
   selectedId = id;
   selectedDate = null;
   selectedHour = null;
@@ -1291,6 +1444,7 @@ function openCounting(id) {
   closeCalendar();
   updateDatePickerButton();
   el.controlStatus.textContent = "";
+  renderCamTabs();
   renderAnalytics(node);
   loadHistoryDates();
 
@@ -1365,6 +1519,11 @@ document.addEventListener("keydown", (event) => {
   }
   if (zoneDraw.active) {
     cancelZoneDraw();
+    return;
+  }
+  if (document.body.classList.contains("mobile-rail-open")) {
+    setMobileRailOpen(false);
+    if (el.railOpenBtn) el.railOpenBtn.focus();
     return;
   }
   if (el.viewCount.classList.contains("is-visible")) {
@@ -1625,24 +1784,24 @@ function renderDirectionSummary(node, liveNode) {
     const widthPct = sumAll > 0 ? Math.max(item.total > 0 ? 3 : 0, (item.total / sumAll) * 100) : 0;
     return (
       '<div class="dir-row">' +
-        '<div class="dir-row-top">' +
-          '<span class="dir-row-name">' +
-            '<i class="dir-dot" style="background:' + escapeHtml(item.color) + '"></i>' +
-            "<span>" + escapeHtml(item.name) + "</span>" +
-          "</span>" +
-          '<span class="dir-row-total">' + fmtNum(item.total) +
-            '<span class="dir-row-pct">(' + pct + "%)</span>" +
-          "</span>" +
-        "</div>" +
-        '<div class="dir-bar-track" aria-hidden="true">' +
-          '<div class="dir-bar-fill" style="width:' + widthPct.toFixed(1) + "%;background:" +
-            escapeHtml(item.color) + '"></div>' +
-        "</div>" +
-        '<div class="dir-row-breakdown">' +
-          '<span><i class="bd-motor"></i>Motor ' + fmtNum(item.motor) + "</span>" +
-          '<span><i class="bd-mobil"></i>Mobil ' + fmtNum(item.mobil) + "</span>" +
-          '<span><i class="bd-truk"></i>Truk/Bus ' + fmtNum(item.truk) + "</span>" +
-        "</div>" +
+      '<div class="dir-row-top">' +
+      '<span class="dir-row-name">' +
+      '<i class="dir-dot" style="background:' + escapeHtml(item.color) + '"></i>' +
+      "<span>" + escapeHtml(item.name) + "</span>" +
+      "</span>" +
+      '<span class="dir-row-total">' + fmtNum(item.total) +
+      '<span class="dir-row-pct">(' + pct + "%)</span>" +
+      "</span>" +
+      "</div>" +
+      '<div class="dir-bar-track" aria-hidden="true">' +
+      '<div class="dir-bar-fill" style="width:' + widthPct.toFixed(1) + "%;background:" +
+      escapeHtml(item.color) + '"></div>' +
+      "</div>" +
+      '<div class="dir-row-breakdown">' +
+      '<span><i class="bd-motor"></i>Motor ' + fmtNum(item.motor) + "</span>" +
+      '<span><i class="bd-mobil"></i>Mobil ' + fmtNum(item.mobil) + "</span>" +
+      '<span><i class="bd-truk"></i>Truk/Bus ' + fmtNum(item.truk) + "</span>" +
+      "</div>" +
       "</div>"
     );
   }).join("");
@@ -1659,11 +1818,34 @@ function renderAnalytics(node) {
 
   renderStreamHealth();
 
-  el.sumTotal.textContent = fmtNum(total(node));
+  const tot = total(node);
+  el.sumTotal.textContent = fmtNum(tot);
 
-  el.countMotor.textContent = fmtNum(node.motor);
-  el.countMobil.textContent = fmtNum(node.mobil);
-  el.countTruk.textContent = fmtNum(node.truk);
+  const mVal = Number(node.motor) || 0;
+  const cVal = Number(node.mobil) || 0;
+  const tVal = Number(node.truk) || 0;
+
+  el.countMotor.textContent = fmtNum(mVal);
+  el.countMobil.textContent = fmtNum(cVal);
+  el.countTruk.textContent = fmtNum(tVal);
+
+  if (el.pctMotor) el.pctMotor.textContent = (tot > 0 ? Math.round((mVal / tot) * 100) : 0) + "%";
+  if (el.pctMobil) el.pctMobil.textContent = (tot > 0 ? Math.round((cVal / tot) * 100) : 0) + "%";
+  if (el.pctTruk) el.pctTruk.textContent = (tot > 0 ? Math.round((tVal / tot) * 100) : 0) + "%";
+
+  if (el.nodeSplitMotor) {
+    el.nodeSplitMotor.dataset.count = mVal;
+    el.nodeSplitMotor.style.flexGrow = mVal || 0;
+  }
+  if (el.nodeSplitMobil) {
+    el.nodeSplitMobil.dataset.count = cVal;
+    el.nodeSplitMobil.style.flexGrow = cVal || 0;
+  }
+  if (el.nodeSplitTruk) {
+    el.nodeSplitTruk.dataset.count = tVal;
+    el.nodeSplitTruk.style.flexGrow = tVal || 0;
+  }
+  renderCamTabs();
 
   el.avgHour.textContent = fmtNum(averagePerHour(node));
   el.avgBasis.textContent = node.avgBasisLabel ||
@@ -1761,6 +1943,8 @@ function chartBarHtml(p) {
 }
 
 function paintChart(points, peak) {
+  if (el.chartYMax) el.chartYMax.textContent = fmtNum(peak);
+  if (el.chartYMid) el.chartYMid.textContent = fmtNum(Math.round(peak / 2));
   const bars = el.chart.querySelectorAll(".chart-bar");
   const pct = (v) => (peak > 0 ? (v / peak) * 100 : 0);
 
@@ -1944,11 +2128,11 @@ function renderSlotDetail(node, points) {
       : "Total Jam " + selectedHour + ":00";
     el.slotDetailFoot.innerHTML =
       "<tr>" +
-        "<td>" + footLabel + "</td>" +
-        '<td class="ft-motor">' + fmtNum(sumM) + "</td>" +
-        '<td class="ft-mobil">' + fmtNum(sumC) + "</td>" +
-        '<td class="ft-truk">' + fmtNum(sumT) + "</td>" +
-        '<td class="ft-total">' + fmtNum(sumTot) + "</td>" +
+      "<td>" + footLabel + "</td>" +
+      '<td class="ft-motor">' + fmtNum(sumM) + "</td>" +
+      '<td class="ft-mobil">' + fmtNum(sumC) + "</td>" +
+      '<td class="ft-truk">' + fmtNum(sumT) + "</td>" +
+      '<td class="ft-total">' + fmtNum(sumTot) + "</td>" +
       "</tr>";
   }
 }
@@ -2242,15 +2426,15 @@ function renderCrudList() {
       : "-";
     return (
       '<li class="crud-node-row' + editingCls + '" data-id="' + escapeHtml(node.id) + '">' +
-        '<div class="crud-row-head">' +
-          "<strong>" + escapeHtml(node.nama) + "</strong>" +
-          "<code>" + escapeHtml(node.id) + "</code>" +
-        "</div>" +
-        '<span class="crud-row-coords">' + coords + "</span>" +
-        '<div class="crud-row-actions">' +
-          '<button type="button" class="crud-row-btn" data-action="edit">Edit</button>' +
-          '<button type="button" class="crud-row-btn is-danger" data-action="delete">Hapus</button>' +
-        "</div>" +
+      '<div class="crud-row-head">' +
+      "<strong>" + escapeHtml(node.nama) + "</strong>" +
+      "<code>" + escapeHtml(node.id) + "</code>" +
+      "</div>" +
+      '<span class="crud-row-coords">' + coords + "</span>" +
+      '<div class="crud-row-actions">' +
+      '<button type="button" class="crud-row-btn" data-action="edit">Edit</button>' +
+      '<button type="button" class="crud-row-btn is-danger" data-action="delete">Hapus</button>' +
+      "</div>" +
       "</li>"
     );
   }).join("");
@@ -2548,9 +2732,18 @@ if (el.crudNodeList) {
       return;
     }
     if (action === "delete") {
+      if (!btn.classList.contains("is-armed")) {
+        el.crudNodeList.querySelectorAll('button[data-action="delete"].is-armed').forEach((other) => {
+          other.classList.remove("is-armed");
+          other.textContent = "Hapus";
+        });
+        btn.classList.add("is-armed");
+        btn.textContent = "Yakin Hapus?";
+        return;
+      }
       const target = nodes.get(nodeId);
       const label = (target && target.nama) || nodeId;
-      if (!window.confirm('Hapus simpang "' + label + '" (' + nodeId + ')?')) return;
+      btn.disabled = true;
       setCrudStatus("Menghapus simpang...", false);
       try {
         const res = await postControlFetch(
@@ -2569,6 +2762,9 @@ if (el.crudNodeList) {
         else renderCrudList();
         setCrudStatus('Simpang "' + label + '" dihapus.', false);
       } catch (err) {
+        btn.disabled = false;
+        btn.classList.remove("is-armed");
+        btn.textContent = "Hapus";
         setCrudStatus("Gagal menghapus: " + err.message, true);
       }
     }
@@ -2647,7 +2843,150 @@ if (el.crudForm) {
   });
 }
 
+function applyTheme(theme, persist) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  if (el.themeToggleBtn && el.themeToggleLabel) {
+    const isLight = next === "light";
+    el.themeToggleBtn.setAttribute("aria-pressed", isLight ? "true" : "false");
+    el.themeToggleBtn.setAttribute("aria-label", isLight ? "Ganti ke mode malam" : "Ganti ke mode siang");
+    el.themeToggleLabel.textContent = isLight ? "NIGHT GRID" : "DAYLIGHT";
+  }
+  if (persist) {
+    try { localStorage.setItem("atcs_theme", next); } catch (err) { }
+  }
+  if (zoneDraw.active) scheduleZonePreview();
+}
+
+if (el.themeToggleBtn) {
+  el.themeToggleBtn.addEventListener("click", () => {
+    const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    applyTheme(current === "light" ? "dark" : "light", true);
+  });
+}
+
+function isMobileViewport() {
+  return window.matchMedia("(max-width: 860px)").matches;
+}
+
+function setMobileRailOpen(open) {
+  document.body.classList.toggle("mobile-rail-open", Boolean(open));
+  if (el.railBackdrop) el.railBackdrop.hidden = !open;
+  if (isMobileViewport() && el.railOpenBtn) {
+    el.railOpenBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+}
+
+function setDesktopRailCollapsed(collapsed) {
+  document.body.classList.toggle("rail-collapsed", Boolean(collapsed));
+  if (!isMobileViewport() && el.dirReopenBtn) {
+    el.dirReopenBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  }
+  setTimeout(() => { if (map) map.invalidateSize(); }, 220);
+}
+
+if (el.navMapBtn) {
+  el.navMapBtn.addEventListener("click", () => {
+    setMobileRailOpen(false);
+    if (el.viewCount.classList.contains("is-visible")) {
+      closeCalendar();
+      selectedDate = null;
+      showView("map");
+    }
+  });
+}
+
+if (el.navCountBtn) {
+  el.navCountBtn.addEventListener("click", () => {
+    setMobileRailOpen(false);
+    if (el.viewCount.classList.contains("is-visible")) return;
+    const targetId = (selectedId && nodes.has(selectedId))
+      ? selectedId
+      : (nodes.keys().next().value || null);
+    if (targetId) openCounting(targetId);
+  });
+}
+
+if (el.navCrudBtn) {
+  el.navCrudBtn.addEventListener("click", () => {
+    setMobileRailOpen(false);
+    openCrudModal(null);
+  });
+}
+
+if (el.fitMapBtn) {
+  el.fitMapBtn.addEventListener("click", () => {
+    if (!map) return;
+    const pts = [...nodes.values()]
+      .filter((n) => n.lat != null && n.lng != null)
+      .map((n) => [n.lat, n.lng]);
+    if (pts.length >= 2) {
+      map.fitBounds(pts, { padding: [48, 48], maxZoom: 15 });
+    } else if (pts.length === 1) {
+      map.setView(pts[0], 15);
+    } else {
+      map.setView(MAP_CENTER, MAP_ZOOM);
+    }
+  });
+}
+
+if (el.dirReopenBtn) {
+  el.dirReopenBtn.addEventListener("click", () => setDesktopRailCollapsed(false));
+}
+
+if (el.railOpenBtn) {
+  el.railOpenBtn.addEventListener("click", () => {
+    if (el.viewCount.classList.contains("is-visible")) {
+      closeCalendar();
+      selectedDate = null;
+      showView("map");
+    }
+    const nextOpen = !document.body.classList.contains("mobile-rail-open");
+    setMobileRailOpen(nextOpen);
+    if (nextOpen && el.nodeSearch) el.nodeSearch.focus();
+  });
+}
+
+if (el.railCloseBtn) {
+  el.railCloseBtn.addEventListener("click", () => {
+    if (isMobileViewport()) {
+      setMobileRailOpen(false);
+      if (el.railOpenBtn) el.railOpenBtn.focus();
+    } else {
+      setDesktopRailCollapsed(true);
+      if (el.dirReopenBtn) el.dirReopenBtn.focus();
+    }
+  });
+}
+
+if (el.railBackdrop) {
+  el.railBackdrop.addEventListener("click", () => setMobileRailOpen(false));
+}
+
+if (el.nodeSearch) {
+  el.nodeSearch.addEventListener("input", () => {
+    searchQuery = el.nodeSearch.value || "";
+    if (el.nodeSearchClear) el.nodeSearchClear.hidden = searchQuery.length === 0;
+    upsertMarkers();
+    renderMenu();
+  });
+}
+
+if (el.nodeSearchClear) {
+  el.nodeSearchClear.addEventListener("click", () => {
+    searchQuery = "";
+    if (el.nodeSearch) {
+      el.nodeSearch.value = "";
+      el.nodeSearch.focus();
+    }
+    el.nodeSearchClear.hidden = true;
+    upsertMarkers();
+    renderMenu();
+  });
+}
+
 async function boot() {
+  applyTheme(document.documentElement.dataset.theme || "dark", false);
   tickClock();
   setInterval(tickClock, 1000);
 
